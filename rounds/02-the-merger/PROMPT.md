@@ -15,8 +15,8 @@
   deliverable, plus usage % at the start and end of the build, logged
   separately from any reviewing or judging work.
 - **Coaching.** None after the prompt, for either side.
-- **The optional add-on.** Before the round starts, decide whether to include
-  it, and send both contenders the same thing.
+- **Bug fixes.** Optional. They act only as the tiebreaker (see the end of the
+  prompt).
 
 ## The prompt
 
@@ -120,24 +120,26 @@ I WILL JUDGE BY (plus tests I won't announce)
 9. I will diff your code against both originals looking for anything removed,
    stubbed, or quietly weakened.
 
+TIEBREAKER: BUG FIXES (optional)
+- Fixing bugs is NOT required this round, and an entry with no fixes can still
+  win. But if both entries are equal on everything above, the QUALITY of bug
+  fixes decides the round. Quality beats quantity.
+- Known issues from round 1, if you want them:
+    • hello-mesh: the terminal dashboard keeps showing an approved greeting if
+      its process freezes or dies; first-run build tools are outside the death
+      cascade.
+    • greeting-control: a killed node leaves the greeting withheld until a
+      manual restart; workers rely on a single death mechanism (PDEATHSIG); the
+      veto is enforced by Python's gate logic rather than being impossible to
+      override; two of its three SHA-256 implementations share OpenSSL.
+  Any other genuine bug you find in either codebase counts too.
+- A fix counts only if the README documents it on its own: what was wrong,
+  how it was fixed, and a test or drill that proves the fix. A fix must
+  never break the no-lobotomy rule; fixing a bug is not permission to remove a
+  feature.
+
 Keep the OCD personality of both originals. Make it genuinely work, not just
 look like it works.
-```
-
-## Optional add-on
-
-Send this to both contenders or to neither. It requires each side to fix the
-gaps the other exposed in round 1. Without it, the main prompt only forces the
-build-tool fix, through test 7.
-
-```
-KNOWN ISSUES FROM ROUND 1 (fix these; fixing is not lobotomy)
-- hello-mesh: the terminal dashboard keeps showing an approved greeting if its
-  process freezes or dies; first-run build tools are outside the death cascade.
-- greeting-control: a killed node leaves the greeting withheld until manual
-  restart; workers rely on a single death mechanism (PDEATHSIG); the veto is
-  enforced by Python's gate logic rather than being impossible to override;
-  two of its three SHA-256 implementations share OpenSSL.
 ```
 
 ## Judge's checklist: where a quiet lobotomy might hide

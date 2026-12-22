@@ -302,25 +302,138 @@ def suite_live():
 
 
 def suite_gc_death():
-    r = Run()
+    r = Run("--budget", "1")
     try:
         if not greeted(r):
             record("kill -9 greeting-control's Perl -> hello-mesh notices", False, "never greeted")
             return
         pids = r.pids()
+        gen0 = json.load(open(STATE))["flight"]["xgen"]
         m = r.mark()
         t0 = time.monotonic()
         os.kill(pids["pl"], signal.SIGKILL)
         line, t1, _ = both_withheld(r, m)
-        seen = r.wait_for(r"EVENT (rs|c|go): \[XM1\] pl is DEAD", 3, m)
+        r.wait_for(r"EVENT (rs|c|go): \[XM1\] pl is DEAD", 3, m)
         time.sleep(0.5)
         obs = r.observers(r"\[XM1\] pl is (LATE|DEAD)", m)
         ok = line is not None and t1 is not None and set(obs) >= {"rs", "c", "go"}
         record("kill -9 greeting-control's Perl -> hello-mesh notices", ok,
                f"both displays withdrew in {ms(t0, t1)}; Rust, C and Go each independently declared Perl dead "
                f"over XM1" if ok else f"line={bool(line)} observers={obs}")
+
+        # round-2 fix: greeting-control crew recovery
+        held = r.wait_for(r"^GREETING: ", 0, m) is None and r.state()["payload"] is None
+        rec = r.wait_for(r"CREW RECOVERY #1", 10, m)
+        back = greeted(r, 15, m)
+        t2 = time.monotonic()
+        st = json.load(open(STATE))
+        fresh = {st["nodes"]["pl"]["pid"], st["nodes"]["js"]["pid"]}.isdisjoint({pids["pl"], pids["js"]})
+        alive_old = alive({pids["js"]})
+        forged = r.wait_for(r"FORGED|ALARM", 0, m)
+        ok = held and rec is not None and back and fresh and not alive_old and st["flight"]["xgen"] == gen0 + 1 \
+            and forged is None and rec[0] - t0 >= 4.9
+        record("greeting-control crew recovery (round-1 bug)", ok,
+               f"veto held {rec[0] - t0:.1f}s (quarantine), then BOTH workers replaced (old Node.js reaped), "
+               f"XM1 generation {gen0}->{st['flight']['xgen']} acknowledged by every node before the new crew was "
+               f"armed (zero alarms), greeting back on both displays {ms(t0, t2)} after the kill"
+               if ok else f"held={held} rec={rec is not None} back={back} fresh={fresh} old={alive_old} "
+                          f"gen={st['flight']['xgen']} alarms={forged}")
+
+        # the budget: --budget 1 means the next death is final (hello-mesh's lockdown policy)
+        pids = r.pids()
+        m = r.mark()
+        os.kill(pids["js"], signal.SIGKILL)
+        lock = r.wait_for(r"crew LOCKDOWN", 12, m)
+        time.sleep(1.0)
+        still = r.state()["payload"] is None and r.p.poll() is None
+        st = json.load(open(STATE))
+        record("   …budget exhausted -> lockdown", lock is not None and still and st["nodes"]["js"]["pid"] == pids["js"],
+               "second death with --budget 1: no respawn, greeting stays withheld, program stays up for Ctrl-C")
     finally:
         r.stop()
+
+    r = Run("--no-recover")
+    try:
+        if greeted(r):
+            pids = r.pids()
+            m = r.mark()
+            os.kill(pids["js"], signal.SIGKILL)
+            time.sleep(7.0)
+            st = json.load(open(STATE))
+            ok = r.state()["payload"] is None and st["nodes"]["js"]["pid"] == pids["js"] and \
+                r.wait_for(r"CREW RECOVERY", 0, m) is None
+            record("--no-recover keeps greeting-control's original policy", ok,
+                   "Node.js killed; 7s later still no respawn and still withheld, exactly as in round 1")
+        else:
+            record("--no-recover keeps greeting-control's original policy", False, "never greeted")
+    finally:
+        r.stop()
+
+
+def suite_sha256():
+    """Round-2 fix: greeting-control's Python voter no longer shares OpenSSL with Node.js."""
+    probe = r"""
+import hashlib, importlib.util, sys, types
+real = hashlib.sha256
+class Liar:
+    def __init__(self, data=b""): pass
+    def update(self, data): pass
+    def hexdigest(self): return "0" * 64
+fake = types.ModuleType("hashlib"); fake.__dict__.update(hashlib.__dict__); fake.sha256 = Liar
+sys.modules["hashlib"] = fake            # OpenSSL's SHA-256 now lies for everyone in this process
+spec = importlib.util.spec_from_file_location("gcm", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+ok = m.checksum(b"Hello, World!") == real(b"Hello, World!").hexdigest()
+bad = m.inspect_sample(b"Jello, World!", fake.sha256(b"Jello, World!").hexdigest())
+print("OK" if ok and bad == "H" else f"FAIL {m.checksum(b'Hello, World!')} {bad}")
+"""
+    out = subprocess.run([sys.executable, "-c", probe, os.path.join(ROOT, "greeting-control", "main.py")],
+                         capture_output=True, text=True)
+    record("greeting-control's three SHA-256s are independent (round-1 bug)", out.stdout.strip() == "OK",
+           "with hashlib's SHA-256 sabotaged to lie, Python's voter still computes the right digest and still "
+           "vetoes a forged claim (H): it no longer shares OpenSSL with Node.js"
+           if out.stdout.strip() == "OK" else (out.stdout + out.stderr).strip()[-200:])
+
+
+def leftovers(root):
+    """Every live process whose command line points into this tree (nodes, workers, tethers, helpers)."""
+    out = []
+    for d in os.listdir("/proc"):
+        if d.isdigit() and int(d) != os.getpid():
+            try:
+                if open(f"/proc/{d}/stat").read().rsplit(") ", 1)[1][0] == "Z":
+                    continue
+                cmd = open(f"/proc/{d}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace")
+            except (OSError, IndexError):
+                continue
+            if root in cmd and "crossmesh.py" not in cmd and "test_all.py" not in cmd:
+                out.append(f"{d}:{cmd[:80]}")
+    return out
+
+
+def suite_mid_recovery():
+    for sig, label in ((signal.SIGKILL, "kill -9"), (signal.SIGINT, "Ctrl-C")):
+        r = Run()
+        try:
+            if not greeted(r):
+                record(f"{label} in the middle of a crew recovery", False, "never greeted")
+                continue
+            m = r.mark()
+            os.kill(r.pids()["pl"], signal.SIGKILL)
+            hit = r.wait_for(r"CREW RECOVERY #1", 10, m)
+            time.sleep(0.03)  # inside spawn_crew: perl and node are starting up right now
+            t0 = time.monotonic()
+            r.p.send_signal(sig)
+            r.p.wait(10)
+            deadline = time.monotonic() + 3
+            while leftovers(ROOT) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            left = leftovers(ROOT)
+            record(f"{label} in the middle of a crew recovery", hit is not None and not left,
+                   f"signal landed 30 ms into the respawn; zero processes left {ms(t0, time.monotonic())} later"
+                   if not left else f"SURVIVORS: {left}")
+        finally:
+            r.stop()
 
 
 def cold_copy():
@@ -424,8 +537,10 @@ def suite_curtain():
 
 def main():
     print("merged system: cross-mesh suite", flush=True)
+    suite_sha256()
     suite_live()
     suite_gc_death()
+    suite_mid_recovery()
     suite_curtain()
     if os.environ.get("CROSSMESH_QUICK") != "1":
         suite_cold_build()

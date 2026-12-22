@@ -229,7 +229,9 @@ class Flight:
         self.emit = emit  # raw line output (manifest / drill / display lines)
         self.mission = None
         self.children, self.ctl, self.xports, self.paths, self.pids = {}, {}, {}, {}, {}
-        self.fds, self.sockets = [], None
+        self.fds, self.links = [], {}
+        self.tether = None
+        self.pending = None
         self.thread = None
         self.stop_evt, self.ready = threading.Event(), threading.Event()
         self.url = None
@@ -239,66 +241,111 @@ class Flight:
         self.down = False
 
     def launch(self, tether):
-        """Main thread, before any other thread exists: memfds, sockets, and the two workers."""
-        fds = []
-        sockets = [dict() for _ in gc.NAMES]
-        for i, name in enumerate(gc.NAMES):
-            fd = os.memfd_create("flight-copy-" + name, os.MFD_CLOEXEC)
-            fds.append(fd)
-            os.write(fd, gc.SPECIMEN)
-            for j in range(i):
+        """Main thread, before any other thread exists: Python's flight copy, then the crew."""
+        self.tether = tether
+        fd = os.memfd_create("flight-copy-" + gc.NAMES[0], os.MFD_CLOEXEC)
+        os.write(fd, gc.SPECIMEN)
+        self.fds = [fd]
+        self.paths = {"py": f"/proc/{os.getpid()}/fd/{fd}"}
+        self.adopt(self.spawn_crew())
+
+    def spawn_crew(self):
+        """Fresh flight copies, all three SEQPACKET links and both workers, tethered. Used at launch
+        and by crew recovery. On any failure or interrupt, nothing it started survives."""
+        fds, socks, ctl, kids, xports = {}, [dict() for _ in gc.NAMES], {}, {}, {}
+        child_side = []
+        try:
+            for i in (1, 2):
+                fds[i] = os.memfd_create("flight-copy-" + gc.NAMES[i], os.MFD_CLOEXEC)
+                os.write(fds[i], gc.SPECIMEN)
+            for i in range(len(gc.NAMES)):
+                for j in range(i):
+                    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                    a.setblocking(False)
+                    b.setblocking(False)
+                    socks[j][i], socks[i][j] = a, b
+            child_side = [*socks[1].values(), *socks[2].values()]
+            RUN.mkdir(exist_ok=True)
+            for i, (runtime, source) in enumerate((("perl", "inspector.pl"), ("node", "auditor.js")), 1):
                 a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
                 a.setblocking(False)
                 b.setblocking(False)
-                sockets[j][i], sockets[i][j] = a, b
-        RUN.mkdir(exist_ok=True)
-        for i, (runtime, source) in enumerate((("perl", "inspector.pl"), ("node", "auditor.js")), 1):
-            a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-            a.setblocking(False)
-            b.setblocking(False)
-            self.ctl[i] = (a, b)
-            links = [s.fileno() for s in sockets[i].values()]
-            err = open(RUN / f"{source}.stderr.log", "a")
-            # greeting-control spawned workers with a preexec_fn tether; this process has threads
-            # later on, so the same tether (PDEATHSIG + parent check before the interpreter
-            # starts) is a tiny exec shim instead. Same guarantee, thread-safe.
-            args = [str(tether), "exec", str(os.getpid()), runtime, str(GC_DIR / source), str(fds[i]),
-                    *map(str, links), str(b.fileno())]
-            self.children[i] = subprocess.Popen(args, pass_fds=(*links, fds[i], b.fileno()),
-                                                stdin=subprocess.DEVNULL, stdout=err, stderr=err,
-                                                start_new_session=True)
-            err.close()
-        self.pids = {"py": os.getpid(), "pl": self.children[1].pid, "js": self.children[2].pid}
-        self.paths = {k: f"/proc/{self.pids[k]}/fd/{fd}" for k, fd in zip(("py", "pl", "js"), fds)}
-        for fd in fds[1:]:
-            os.close(fd)
-        for row in sockets[1:]:
-            for s in row.values():
+                ctl[i] = a
+                child_side.append(b)
+                links = [s.fileno() for s in socks[i].values()]
+                with open(RUN / f"{source}.stderr.log", "a") as err:
+                    # greeting-control spawned workers with a preexec_fn tether; this process has
+                    # threads, so the same tether (PDEATHSIG + parent check before the interpreter
+                    # starts) is a tiny exec shim instead. Same guarantee, thread-safe.
+                    args = [str(self.tether), "exec", str(os.getpid()), runtime, str(GC_DIR / source), str(fds[i]),
+                            *map(str, links), str(b.fileno())]
+                    kids[i] = subprocess.Popen(args, pass_fds=(*links, fds[i], b.fileno()),
+                                               stdin=subprocess.DEVNULL, stdout=err, stderr=err,
+                                               start_new_session=True)
+            fdnum = dict(fds)
+            while fds:  # pop before close: never close an fd number twice in a threaded process
+                os.close(fds.popitem()[1])
+            for s in child_side:
                 s.close()
-        for _, b in self.ctl.values():
-            b.close()
-        self.fds, self.sockets = fds[:1], sockets
-        deadline = time.monotonic() + 8
-        while len(self.xports) < 2 and time.monotonic() < deadline:
-            for i, (a, _) in self.ctl.items():
-                try:
-                    rec = a.recv(256).decode("ascii", "replace")
-                except BlockingIOError:
-                    continue
-                m = re.fullmatch(r"XPORT (\d+)", rec)
-                if m:
-                    self.xports[i] = int(m.group(1))
-            if any(c.poll() is not None for c in self.children.values()):
-                raise RuntimeError("a greeting-control worker died before reporting its XM1 port")
-            time.sleep(0.01)
-        if len(self.xports) < 2:
-            raise RuntimeError("greeting-control workers never reported their XM1 ports")
+            deadline = time.monotonic() + 8
+            while len(xports) < 2 and time.monotonic() < deadline:
+                for i, a in ctl.items():
+                    try:
+                        rec = a.recv(256).decode("ascii", "replace")
+                    except BlockingIOError:
+                        continue
+                    m = re.fullmatch(r"XPORT (\d+)", rec)
+                    if m:
+                        xports[i] = int(m.group(1))
+                if any(c.poll() is not None for c in kids.values()):
+                    raise RuntimeError("a greeting-control worker died before reporting its XM1 port")
+                time.sleep(0.01)
+            if len(xports) < 2:
+                raise RuntimeError("greeting-control workers never reported their XM1 ports")
+        except BaseException:
+            self.discard({"children": kids, "ctl": ctl, "links": socks[0]})
+            while fds:
+                os.close(fds.popitem()[1])
+            for s in child_side:
+                s.close()
+            raise
+        return {"children": kids, "ctl": ctl, "links": socks[0], "xports": xports,
+                "pids": {"pl": kids[1].pid, "js": kids[2].pid},
+                "paths": {k: f"/proc/{kids[i].pid}/fd/{fdnum[i]}" for i, k in ((1, "pl"), (2, "js"))}}
+
+    @staticmethod
+    def discard(crew):
+        """Kill and reap a crew that never went live (or is being retired); close Python's ends."""
+        for c in crew["children"].values():
+            if c.poll() is None:
+                c.kill()
+            try:
+                c.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        for s in (*crew["ctl"].values(), *crew["links"].values()):
+            s.close()
+
+    def adopt(self, crew):
+        self.children, self.ctl, self.links = crew["children"], crew["ctl"], crew["links"]
+        self.xports = crew["xports"]
+        self.pids = {"py": os.getpid(), **crew["pids"]}
+        self.paths = {"py": self.paths["py"], **crew["paths"]}
+
+    def swap(self, crew, timeout=2.0):
+        """Main thread: hand a freshly spawned crew to the director, which adopts it between two
+        steps and builds a fresh greeting-control Mission around it."""
+        done = threading.Event()
+        self.pending = (crew, done)
+        if not done.wait(timeout):
+            self.pending = None
+            raise RuntimeError("the flight director did not adopt the new crew")
 
     def configure(self, gen, key, hm_ports, commits):
         """Hand both workers the current cross-mesh generation (new key, roster, commitments)."""
         rec = (f"XCFG gen={gen} key={key.hex()} peers={','.join(f'{n}:{p}' for n, p in hm_ports)} "
                f"commits={','.join(f'{n}:{c.hex()}' for n, c in commits.items())}").encode()
-        for i, (a, _) in self.ctl.items():
+        for a in self.ctl.values():
             try:
                 a.send(rec)
             except OSError:
@@ -326,27 +373,48 @@ class Flight:
             (RUN / "flight-director.crash.log").write_text(traceback.format_exc())
             self.ready.set()
 
-    async def _main(self):
-        # Built inside this thread's loop: greeting-control's Mission owns asyncio Events.
-        m = self.mission = gc.Mission(self.fds[0], self.sockets[0], self.children,
-                                      printer=self.note_sink, gate=self.gate)
-        m.note("PREFLIGHT", "One comma. Two words. Three independent reasons to lose sleep. Four more languages next door.")
+    def new_mission(self, old=None):
+        # Built inside the director's loop: greeting-control's Mission owns asyncio Events.
+        m = gc.Mission(self.fds[0], self.links, self.children, printer=self.note_sink, gate=self.gate)
+        if old is not None:  # crew recovery: one continuous flight log, clock and revision counter
+            m.log.extend(old.log)
+            m.log_id, m.revision, m.started = old.log_id, old.revision + 1, old.started
+            old.changed.set()
+            m.note("RECOVERY", "Fresh crew aboard. Every vote starts red again; three unanimous rounds or nothing.")
+        else:
+            m.note("PREFLIGHT", "One comma. Two words. Three independent reasons to lose sleep. Four more languages next door.")
         for name, key in zip(gc.NAMES, ("py", "pl", "js")):
             m.note("MANIFEST", f"{name:<7} PID={self.pids[key]}  payload={self.paths[key]}")
         self.emit("Drill variables for a second shell:")
         self.emit(" ".join(f"{label}_PID={self.pids[k]} {label}_COPY={self.paths[k]}"
                            for label, k in (("PY", "py"), ("PERL", "pl"), ("NODE", "js"))))
+        return m
+
+    def take_pending(self):
+        crew, done = self.pending
+        self.pending = None
+        old_links, old_ctl, old = self.links, self.ctl, self.mission
+        self.adopt(crew)
+        self.mission = self.new_mission(old)
+        for s in (*old_links.values(), *old_ctl.values()):
+            s.close()
+        done.set()
+
+    async def _main(self):
+        m = self.mission = self.new_mission()
         m.step()
         self.last_step = time.monotonic()
         page = (GC_DIR / "panel.html").read_bytes()
-        server = await asyncio.start_server(lambda r, w: gc.serve_client(r, w, m, page),
+        server = await asyncio.start_server(lambda r, w: gc.serve_client(r, w, self.mission, page),
                                             "127.0.0.1", self.port_req, limit=4096)
         self.url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
         self.ready.set()
         next_tick = time.monotonic()
         try:
             while not self.stop_evt.is_set():
-                m.step()
+                if self.pending is not None:
+                    self.take_pending()
+                self.mission.step()
                 self.last_step = time.monotonic()
                 next_tick = max(next_tick + 0.015, time.monotonic())
                 await asyncio.sleep(max(0, next_tick - time.monotonic()))
@@ -362,10 +430,8 @@ class Flight:
         if self.thread is not None:
             self.thread.join(timeout=0.2 if force else 1.0)
         # Closing the director's sockets is itself a death signal for both workers (round-1 fix).
-        for s in (self.sockets[0].values() if self.sockets else []):
+        for s in (*self.links.values(), *self.ctl.values()):
             s.close()
-        for a, _ in self.ctl.values():
-            a.close()
         for fd in self.fds:
             try:
                 os.close(fd)
@@ -523,6 +589,10 @@ class MergedMesh(hm.Mesh):
 # ===========================================================================
 #  hello-mesh's Supervisor, extended: it also runs greeting-control's crew
 # ===========================================================================
+ROSTER_ACK = re.compile(r"\[XM1\] New cross-mesh generation (\d+):")
+CREW_QUARANTINE_S = hm.RECOVER_COOLDOWN_S  # hello-mesh's own hold before any recovery
+
+
 class MergedSupervisor(hm.Supervisor):
     mesh_class = MergedMesh
 
@@ -543,9 +613,22 @@ class MergedSupervisor(hm.Supervisor):
         self.announced = False
         self.shutting_down = False
         self.crew_notes = set()
+        # greeting-control crew recovery (round-2 fix): same policy as hello-mesh's own recovery
+        self.crew_budget = args.budget
+        self.crew_dead_at = None
+        self.crew_lockdown = False
+        self.crew_healthy_since = None
+        self.crew_recoveries = 0
+        self.roster_acks = {}
+        self.roster_cv = threading.Condition()
 
     # --- output -------------------------------------------------------------------
     def say(self, src, text):
+        m = ROSTER_ACK.match(text) if src in ("rs", "c", "go") else None
+        if m:
+            with self.roster_cv:
+                self.roster_acks[src] = int(m.group(1))
+                self.roster_cv.notify_all()
         if self.profile == "flight":
             age = time.monotonic() - self.events.t0
             self.plain_print(f"[T+{age:07.2f}] {'MESH':8s} {src}: {text}")
@@ -696,6 +779,12 @@ class MergedSupervisor(hm.Supervisor):
             if (a, b) not in seen and len(seen) < 4:
                 seen.add((a, b))
                 out.append((a, f"cross-mesh: {NAME.get(a, a)} sees {NAME.get(b, b)} {s}"))
+        if self.crew_dead_at is not None and not self.args.no_recover and not self.crew_lockdown and self.crew_budget > 0:
+            left = max(0.0, CREW_QUARANTINE_S - (now - self.crew_dead_at))
+            out.append(("gc", f"crew down: fresh greeting-control crew in {left:.1f}s "
+                              f"(crew budget {self.crew_budget}/{self.args.budget})"))
+        elif self.crew_lockdown:
+            out.append(("gc", "crew LOCKDOWN: crew recovery budget exhausted"))
         if self.shutting_down:
             out.append(("py", "shutting down: greeting withdrawn"))
         elif self.curtain is not None and not self.curtain.ok():
@@ -770,13 +859,94 @@ class MergedSupervisor(hm.Supervisor):
         if f.error and "director" not in self.crew_notes:
             self.crew_notes.add("director")
             self.say("py", f"The greeting-control flight director crashed: {f.error}. The greeting stays withheld.")
-        for i, key in ((1, "pl"), (2, "js")):
-            c = f.children.get(i)
-            if c is not None and c.poll() is not None and key not in self.crew_notes:
+        dead = [(key, c) for i, key in ((1, "pl"), (2, "js")) for c in [f.children.get(i)]
+                if c is not None and c.poll() is not None]
+        for key, c in dead:
+            if key not in self.crew_notes:
                 self.crew_notes.add(key)
-                self.say("py", f"{NAME[key]} (pid {c.pid}) EXITED: {hm.describe_exit(c.returncode)}. "
-                               "greeting-control never respawns its crew, so the greeting stays withheld "
-                               "until you restart the program.")
+                self.say("py", f"{NAME[key]} (pid {c.pid}) EXITED: {hm.describe_exit(c.returncode)}. " + self.crew_plan())
+        if dead and self.crew_dead_at is None:
+            self.crew_dead_at = now
+        if self.healthy_since is None:
+            self.crew_healthy_since = None
+        elif self.crew_healthy_since is None:
+            self.crew_healthy_since = now
+        elif now - self.crew_healthy_since >= hm.BUDGET_REFILL_S and self.crew_budget < self.args.budget:
+            self.crew_budget += 1
+            self.crew_healthy_since = now
+            self.say("py", f"greeting-control crew: {hm.BUDGET_REFILL_S:.0f}s of continuous health. "
+                           f"Restoring one crew recovery ({self.crew_budget}/{self.args.budget}).")
+        if (self.crew_dead_at is None or self.args.no_recover or self.crew_lockdown
+                or self.stopping or self.shutting_down or now - self.crew_dead_at < CREW_QUARANTINE_S):
+            return
+        if self.crew_budget <= 0:
+            self.crew_lockdown = True
+            self.say("py", "greeting-control crew LOCKDOWN. Crew recovery budget exhausted. I will not keep "
+                           "resurrecting a crew that keeps dying. The greeting stays withheld. Ctrl-C to exit.")
+            return
+        self.recover_crew()
+
+    def crew_plan(self):
+        if self.args.no_recover:
+            return "--no-recover: greeting-control's original policy, so the greeting stays withheld until you restart."
+        if self.crew_lockdown or self.crew_budget <= 0:
+            return "No crew recoveries left, so the greeting stays withheld until you restart."
+        return (f"The veto holds for {CREW_QUARANTINE_S:.0f}s, then the whole crew is replaced "
+                f"(crew recovery budget {self.crew_budget}/{self.args.budget}).")
+
+    def recover_crew(self):
+        """Replace BOTH greeting-control workers: fresh flight copies, fresh SEQPACKET links, a fresh
+        Mission, and a fresh XM1 generation so every hello-mesh node re-rosters the new ports."""
+        f = self.flight
+        self.crew_budget -= 1
+        self.crew_recoveries += 1
+        self.say("py", f"greeting-control CREW RECOVERY #{self.crew_recoveries} (budget left {self.crew_budget}/"
+                       f"{self.args.budget}): retiring the survivor, then a fresh Perl and Node.js.")
+        # 1. Retire the old crew first, so no frame signed with the old key is still in flight.
+        for c in f.children.values():
+            if c.poll() is None:
+                c.terminate()
+        for c in f.children.values():
+            try:
+                c.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                c.kill()
+                c.wait()
+        # 2. Spawn and adopt the new crew (both steps leave nothing behind if interrupted).
+        try:
+            crew = f.spawn_crew()
+            try:
+                f.swap(crew)
+            except BaseException:
+                if f.children is not crew["children"]:
+                    f.discard(crew)
+                raise
+        except (RuntimeError, OSError) as e:
+            self.say("py", f"greeting-control crew recovery FAILED: {e}. Trying again after another quarantine.")
+            self.crew_dead_at = time.monotonic()
+            return
+        # 3. New cross-mesh generation: Python, then every live hello-mesh node, acknowledged...
+        self.xgen += 1
+        self.xkey = secrets.token_bytes(32)
+        xp = f.xports
+        with self.mesh.lock:
+            self.mesh.xm.configure(self.xgen, self.xkey, [("pl", "Perl", xp[1]), ("js", "Node.js", xp[2])])
+        roster = f"XROSTER gen={self.xgen} key={self.xkey.hex()} peers=pl:{xp[1]},js:{xp[2]}"
+        live = [n for n, c in self.children.items() if c.popen.poll() is None and c.send(roster)]
+        deadline = time.monotonic() + 1.0
+        with self.roster_cv:
+            while any(self.roster_acks.get(n) != self.xgen for n in live) and time.monotonic() < deadline:
+                self.roster_cv.wait(0.05)
+            late = [n for n in live if self.roster_acks.get(n) != self.xgen]
+        if late:
+            self.say("py", f"[XM1] {', '.join(late)} did not confirm generation {self.xgen} within 1s; arming anyway.")
+        # 4. ...and only then the new crew, so no node ever sees a new-key frame it cannot verify.
+        self.on_mesh_live()
+        self.crew_dead_at = None
+        self.crew_notes -= {"pl", "js"}
+        self.write_state()
+        self.say("py", f"[XM1] Cross-mesh generation {self.xgen}: new crew rostered (Perl pid {f.pids['pl']}, "
+                       f"Node.js pid {f.pids['js']}). Certifying from scratch.")
 
     def header_extra(self):
         return f" · panel {self.flight.url}" if self.flight and self.flight.url else ""

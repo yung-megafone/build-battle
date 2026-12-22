@@ -427,7 +427,8 @@ def main():
     suite_live()
     suite_gc_death()
     suite_curtain()
-    suite_cold_build()
+    if os.environ.get("CROSSMESH_QUICK") != "1":
+        suite_cold_build()
     passed = sum(ok for _, ok, _ in RESULTS)
     print(f"\n{passed}/{len(RESULTS)} cross-mesh checks passed.")
     return 0 if passed == len(RESULTS) else 1

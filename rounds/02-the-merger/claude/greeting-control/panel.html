@@ -47,6 +47,10 @@ td:first-child{font-weight:600}.good{color:var(--green)}.bad{color:var(--orange)
 <section class="panel"><div class="section-heading"><h2>Consensus matrix</h2><span class="kicker">Live votes</span></div>
 <table><thead><tr><th>Voter ↓ / Copy →</th><th>Python</th><th>Perl</th><th>Node.js</th></tr></thead><tbody id="matrix"></tbody></table>
 </section></div>
+<section class="panel" id="crosspanel" hidden><div class="section-heading"><h2>Merged surveillance matrix</h2><span class="kicker" id="xgen">XM1</span></div>
+<p class="kicker" id="meshline"></p>
+<table><thead><tr><th>Voter ↓ / Node →</th><th>Python</th><th>Rust</th><th>C</th><th>Go</th><th>Perl</th><th>Node.js</th></tr></thead><tbody id="xmatrix"></tbody></table>
+</section>
 <div id="detail" role="status">Awaiting the first signed-off roll call.</div>
 <div class="section-heading loghead"><h2>Flight recorder</h2><span class="summary" id="summary"></span></div><div id="journal"></div>
 </main>
@@ -108,6 +112,7 @@ function render(data, started) {
     cell.className = code === 'G' ? 'good' : code ? 'bad' : 'unseen';
   }));
   el('summary').textContent = data.checks.toLocaleString() + ' audit cycles';
+  renderCross(data);
   if (data.logs.length && data.logs[data.logs.length-1][0] !== lastLog) {
     lastLog = data.logs[data.logs.length-1][0];
     const items = data.logs.slice(-14).reverse().map(([,t,level,msg]) => {
@@ -120,6 +125,26 @@ function render(data, started) {
     });
     el('journal').replaceChildren(...items);
   }
+}
+// Merged system only: hello-mesh's consent and the whole two-mesh surveillance matrix (HB1, HG1
+// and XM1 verdicts). Every cell is one node's own verdict about another. Absent fields (standalone) hide the panel.
+const xnodes = ['py','rs','c','go','pl','js'], xlabel = {py:'Python',rs:'Rust',c:'C',go:'Go',pl:'Perl',js:'Node.js'};
+let xcells = null;
+function renderCross(data) {
+  if (!data.cross || !data.mesh) return;
+  el('crosspanel').hidden = false;
+  if (!xcells) xcells = xnodes.map(r => {
+    const row = el('xmatrix').insertRow(); row.insertCell().textContent = xlabel[r];
+    return xnodes.map(() => { const c = row.insertCell(); c.textContent = '—'; return c; });
+  });
+  xnodes.forEach((r, i) => xnodes.forEach((c, j) => {
+    const v = (data.cross.rows[r] || {})[c];
+    xcells[i][j].textContent = v === undefined ? (r === c ? '·' : '') : v;
+    xcells[i][j].className = v === undefined ? 'unseen' : v === 'OK' ? 'good' : 'bad';
+  }));
+  el('xgen').textContent = 'XM1 generation ' + data.cross.gen;
+  const consent = Object.entries(data.mesh.consent).map(([n, v]) => xlabel[n] + ' ' + (v === 'OK' ? '✓' : '✗')).join(' · ');
+  el('meshline').textContent = 'hello-mesh epoch ' + data.mesh.epoch + ' · share release: ' + consent;
 }
 async function poll() {
   while (true) {

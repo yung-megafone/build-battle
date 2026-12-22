@@ -665,9 +665,10 @@ class MergedSupervisor(hm.Supervisor):
 
     def cross_matrix(self, now):
         rows = {}
-        for r in self.mesh.order + ["pl", "js"]:
-            cols = ["pl", "js"] if r in self.mesh.order else self.mesh.order
-            rows[r] = {c: self.matrix_cell(r, c, now, self.matrix_row_stale(r, now)) for c in cols}
+        names = self.mesh.order + ["pl", "js"]
+        for r in names:
+            stale = self.matrix_row_stale(r, now)
+            rows[r] = {c: self.matrix_cell(r, c, now, stale) for c in names if c != r}
         return {"gen": self.mesh.xm.gen, "rows": rows}
 
     def mesh_summary(self, now, reasons):

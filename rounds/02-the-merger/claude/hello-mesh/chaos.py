@@ -14,6 +14,16 @@ chaos.py — break hello-mesh on purpose, from a second terminal.
     python3 chaos.py killpy            SIGKILL the UI, then verify every node is gone
 
 <node> may also be "py" for tamper/lie/freeze/thaw (the Python UI process is a mesh node too).
+
+Merged system: greeting-control's nodes are "pl" (Perl) and "js" (Node.js); kill, term,
+freeze and thaw work on them too. greeting-control's own drills:
+
+    python3 chaos.py corrupt <py|pl|js> [text]   overwrite that voter's live flight copy (default: Jello, World!)
+    python3 chaos.py restore <py|pl|js>          put the 13 original bytes back
+    python3 chaos.py isolate                     SIGUSR1 to Perl: cut only the Perl -> Node.js HG1 link (repeat to heal)
+    python3 chaos.py falseclaim                  SIGUSR2 to Node.js: publish a false SHA-256 claim (repeat to heal)
+    python3 chaos.py wire                        SIGHUP to Node.js: cycle bad version / replay / future clock on HG1
+    python3 chaos.py xforge [as-node]            inject a forged XM1 cross-mesh frame (bad HMAC) into every node
 """
 from __future__ import annotations
 
@@ -81,6 +91,32 @@ def send(name, sig, what):
     node = target(st, name)
     os.kill(node["pid"], sig)
     print(f"{what}: sent {signal.Signals(sig).name} to {name} ({node['lang']}, pid {node['pid']})")
+
+
+GREETING = bytes([72, 101, 108, 108, 111, 44, 32, 87, 111, 114, 108, 100, 33])
+GC_NODES = ("pl", "js")
+
+
+def corrupt(name, data):
+    st = load_state()
+    copies = (st.get("flight") or {}).get("copies") or {}
+    if name not in copies:
+        sys.exit(f"No flight copy for {name!r}. Flight copies: {', '.join(copies) or 'none (not the merged system?)'}")
+    with open(copies[name], "wb") as f:
+        f.write(data)
+    print(f"wrote {len(data)} bytes to {name}'s live flight copy ({copies[name]})")
+
+
+def xforge(as_node="pl"):
+    st = load_state()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    body = "|".join(["XM1", str(st.get("flight", {}).get("xgen", 1)), as_node, str(10 ** 12), "1", GREETING.hex(),
+                     "0" * 64, "-", "GGG", "py=OK", "py:1"])
+    pkt = (body + "|" + secrets.token_hex(32)).encode()
+    hit = [n for n, v in st["nodes"].items() if n != as_node and v.get("port")]
+    for n in hit:
+        s.sendto(pkt, ("127.0.0.1", st["nodes"][n]["port"]))
+    print(f"xforge: sent an XM1 frame claiming to be {as_node!r} with a garbage HMAC to: {', '.join(hit)}")
 
 
 def forge(as_node="rs"):
@@ -152,10 +188,24 @@ def main(argv):
         send(need(), signal.SIGKILL, "kill")
     elif cmd == "term":
         send(need(), signal.SIGTERM, "term")
+    elif cmd in ("tamper", "lie") and rest and rest[0] in GC_NODES:
+        sys.exit(f"{cmd} is a hello-mesh drill. For greeting-control's {rest[0]}, use: corrupt, isolate, falseclaim, wire")
     elif cmd == "tamper":
         send(need(), signal.SIGUSR1, "tamper")
     elif cmd == "lie":
         send(need(), signal.SIGUSR2, "lie")
+    elif cmd == "corrupt":
+        corrupt(need(), (" ".join(rest[1:]) if len(rest) > 1 else "Jello, World!").encode())
+    elif cmd == "restore":
+        corrupt(need(), GREETING)
+    elif cmd == "isolate":
+        send("pl", signal.SIGUSR1, "isolate")
+    elif cmd == "falseclaim":
+        send("js", signal.SIGUSR2, "falseclaim")
+    elif cmd == "wire":
+        send("js", signal.SIGHUP, "wire")
+    elif cmd == "xforge":
+        xforge(rest[0] if rest else "pl")
     elif cmd == "freeze":
         send(need(), signal.SIGSTOP, "freeze")
     elif cmd == "thaw":

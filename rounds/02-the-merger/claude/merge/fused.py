@@ -1086,8 +1086,8 @@ class MergedSupervisor(hm.Supervisor):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="hello-mesh × greeting-control: two paranoid meshes, one greeting.")
     ap.add_argument("--plain", action="store_true", help="line output instead of the live dashboard")
-    ap.add_argument("--no-recover", action="store_true", help="never run a hello-mesh recovery ceremony")
-    ap.add_argument("--budget", type=int, default=3, help="max back-to-back hello-mesh recovery ceremonies")
+    ap.add_argument("--no-recover", action="store_true", help="never recover: no hello-mesh ceremony, no fresh greeting-control crew (round-1 behaviour of both)")
+    ap.add_argument("--budget", type=int, default=3, help="max back-to-back recoveries, counted separately for hello-mesh ceremonies and greeting-control crews (default 3)")
     ap.add_argument("--nodes", default=None, help="hello-mesh node subset, e.g. rs,c (default: all available)")
     ap.add_argument("--rebuild", action="store_true", help="recompile every native component from source")
     ap.add_argument("--port", type=int, default=0, help="browser panel port (default: an unused port)")

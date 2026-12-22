@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -63,10 +64,22 @@ static void wipe(const char *why) {
     ARMED = 0;
 }
 
+/* On the way out: let the terminal take the wipe before the last descriptor closes. */
+static void wipe_and_exit(const char *why) {
+    int was = ARMED;
+    wipe(why);
+    if (was && TTY >= 0) {
+        tcdrain(TTY);
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+    _exit(0);
+}
+
 static void reply(const char *what, unsigned long n) {
     char b[64];
     int k = snprintf(b, sizeof b, "%s %lu\n", what, n);
-    if (write(1, b, (size_t)k) < 0) { wipe("lost contact with the UI"); _exit(0); }
+    if (write(1, b, (size_t)k) < 0) wipe_and_exit("lost contact with the UI");
 }
 
 int main(int argc, char **argv) {
@@ -89,7 +102,7 @@ int main(int argc, char **argv) {
     size_t len = 0;
     unsigned long n = 0;
     for (;;) {
-        if (STOP || (long)getppid() != ppid) { wipe("the UI died"); return 0; }
+        if (STOP || (long)getppid() != ppid) wipe_and_exit("the UI died");
         double left = ARMED ? DEADLINE - now_s() : 1.0;
         if (ARMED && left <= 0) { wipe("the UI stopped renewing its lease (frozen?)"); continue; }
         struct pollfd pf = {0, POLLIN, 0};
@@ -97,7 +110,7 @@ int main(int argc, char **argv) {
         if (pr < 0 && errno == EINTR) continue;
         if (pr > 0) {
             ssize_t r = read(0, buf + len, sizeof buf - 1 - len);
-            if (r <= 0) { wipe("lost contact with the UI"); return 0; }
+            if (r <= 0) wipe_and_exit("lost contact with the UI");
             len += (size_t)r;
             char *nl;
             while ((nl = memchr(buf, '\n', len)) != NULL) {

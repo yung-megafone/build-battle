@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#f3f2eb">
+<link rel="icon" href="data:,">
+<title>Greeting Control · Flight operations</title>
+<style>
+:root{color-scheme:light;--paper:#f3f2eb;--ink:#202b27;--line:#c8cdc0;--green:#345f43;--orange:#994628;--mono:"IBM Plex Mono","DejaVu Sans Mono",monospace;--sans:"Inter","Helvetica Neue",Arial,sans-serif}
+*{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans)}
+main{max-width:1180px;margin:auto;padding:24px clamp(16px,5vw,64px) 40px}
+header,.section-heading,.screen-top,.screen-bottom,.connection,.mast,.summary{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{border-bottom:2px solid var(--ink);padding:0 0 15px}
+.mast{font-size:12px;font-weight:750;letter-spacing:.04em;justify-content:flex-start}
+.mark{width:24px;height:24px;border:2px solid;background:repeating-linear-gradient(135deg,transparent 0 3px,var(--ink) 3px 5px);border-radius:50%}
+.mono,.label,.connection,.screen-top,.screen-bottom,.kicker,table,.entry,.summary{font-family:var(--mono)}
+.label,.connection,.screen-top,.screen-bottom,.kicker,th,.summary{font-size:11px;letter-spacing:.065em}
+.connection{font-size:10px;text-transform:uppercase}.lamp{width:8px;height:8px;border-radius:50%;background:#956132}.online .lamp{background:#427451}
+h1{font-size:clamp(45px,7vw,84px);line-height:.99;letter-spacing:-.065em;font-weight:620;margin:32px 0 28px}
+.instruments{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(270px,1fr);gap:18px}
+.screen{background:#182a24;color:#e4ecdc;border:1px solid #17241d;border-radius:6px;display:flex;flex-direction:column;justify-content:space-between;padding:20px 22px;min-height:224px;
+background-image:linear-gradient(#a3cea808 1px,transparent 1px),linear-gradient(90deg,#a3cea808 1px,transparent 1px);background-size:18px 18px}
+.screen-top,.screen-bottom{text-transform:uppercase;font-size:10px;color:#c2cec1}.screen-top .status{color:#ffbb85}.screen.go .status{color:#b9e98b}
+.readout{position:relative;min-height:84px;display:flex;align-items:center}
+#word,#blank{font-family:var(--mono);letter-spacing:-.065em;font-size:clamp(26px,3.9vw,52px);font-weight:500}
+#word{opacity:0;position:absolute;color:#d4f2aa}#blank{color:#d6ded0}
+#blank[hidden]{display:none}.meter{display:inline-flex;gap:3px;margin-right:6px}.meter b{display:block;width:11px;height:7px;background:#47564b}.meter .on{background:#c5e9a2}
+.panel{background:#fbfaf4;border:1px solid var(--line);border-radius:6px;padding:19px 20px}
+h2{font-size:20px;letter-spacing:-.04em;margin:0}.kicker{text-transform:uppercase;color:#536050;font-size:10px}
+table{border-collapse:collapse;width:100%;margin-top:15px;font-size:12px;text-align:center}td,th{padding:8px 3px;border-top:1px solid #dde0d6}
+th{text-transform:uppercase;font-size:9px;font-weight:550;color:#526051}th:first-child,td:first-child{text-align:left}
+td:first-child{font-weight:600}.good{color:var(--green)}.bad{color:var(--orange);font-weight:bold}.unseen{color:#798275}
+#detail{margin:12px 2px 0;font-size:13px;line-height:1.45;min-height:1.45em;color:var(--orange);overflow-wrap:anywhere}
+.loghead{margin-top:25px;border-top:2px solid var(--ink);padding-top:14px}
+.summary{color:#4c584d;font-size:10px;letter-spacing:0}.entry{display:grid;grid-template-columns:65px 88px minmax(0,1fr);gap:6px;font-size:12px;line-height:1.5;padding:8px 0;border-bottom:1px solid var(--line)}
+.entry time{color:#586457}.entry strong{font-size:10px;letter-spacing:.04em;align-self:baseline}.entry span{overflow-wrap:anywhere}
+#journal{margin-top:14px}.entry.veto strong,.entry.hold strong{color:var(--orange)}.entry.granted strong,.entry.rollcall strong{color:var(--green)}
+@media(max-width:720px){.instruments{grid-template-columns:1fr}.screen{min-height:175px}.panel{padding:16px}.entry{grid-template-columns:52px 61px 1fr;font-size:11px}.entry strong{font-size:9px}.summary{max-width:100px;text-align:right}h1{margin:24px 0}.kicker{font-size:9px}}
+</style>
+<main>
+<header><div class="mast"><span class="mark" aria-hidden="true"></span> Flight Operations</div><div class="connection" id="connection"><i class="lamp"></i><span id="link">Connecting</span></div></header>
+<h1>Greeting Control</h1>
+<div class="instruments">
+<section class="screen" id="screen"><div class="screen-top"><span>Payload display</span><strong id="phase" class="status">INTERLOCKED</strong></div>
+<div class="readout"><span id="blank">Withheld</span><span id="word"></span></div>
+<div class="screen-bottom"><span><i class="meter"><b></b><b></b><b></b></i> <span id="rounds">0/3 rounds</span></span><span id="lease">Lease closed</span></div></section>
+<section class="panel"><div class="section-heading"><h2>Consensus matrix</h2><span class="kicker">Live votes</span></div>
+<table><thead><tr><th>Voter ↓ / Copy →</th><th>Python</th><th>Perl</th><th>Node.js</th></tr></thead><tbody id="matrix"></tbody></table>
+</section></div>
+<div id="detail" role="status">Awaiting the first signed-off roll call.</div>
+<div class="section-heading loghead"><h2>Flight recorder</h2><span class="summary" id="summary"></span></div><div id="journal"></div>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const names = ['Python','Perl','Node.js'];
+const reasons = {G:'Verified',W:'Waiting',L:'Late',X:'Closed',F:'Frame',S:'Sequence',B:'Bytes',H:'Digest',R:'Sample',A:'Receipt'};
+const cells = names.map(name => {
+  const row = el('matrix').insertRow();
+  row.insertCell().textContent = name;
+  return names.map(() => {const cell = row.insertCell(); cell.textContent = '—'; return cell;});
+});
+let timer, animation, revision = -1, lastLog = -1, request, epoch = 0;
+function closeGate(phase) {
+  clearTimeout(timer);
+  if (animation) animation.cancel();
+  el('word').textContent = '';
+  el('blank').hidden = false;
+  el('screen').classList.remove('go');
+  el('phase').textContent = phase;
+  el('lease').textContent = 'Lease closed';
+}
+function offline(message) {
+  closeGate('INTERLOCKED');
+  el('link').textContent = 'No fresh signal';
+  el('connection').classList.remove('online');
+  el('detail').textContent = message;
+  el('rounds').textContent = '0/3 rounds';
+  document.querySelectorAll('.meter b').forEach(b => b.className = '');
+  cells.flat().forEach(c => {c.textContent = '—'; c.className = 'unseen';});
+}
+function grant(payload, remaining) {
+  clearTimeout(timer);
+  if (animation) animation.cancel();
+  // The base opacity is zero. A short animation makes the pixels visible
+  // only during this lease, even if a later fetch never finishes.
+  animation = el('word').animate([{opacity:1},{opacity:1}], {duration:remaining});
+  el('word').textContent = payload;
+  el('blank').hidden = true;
+  el('screen').classList.add('go');
+  el('phase').textContent = 'CLEARED';
+  el('lease').textContent = 'Lease active';
+  timer = setTimeout(() => offline('Display lease expired. Awaiting fresh telemetry.'), remaining);
+}
+function render(data, started) {
+  const remaining = data.lease_ms - (performance.now() - started);
+  el('connection').classList.add('online');
+  el('link').textContent = 'Telemetry live';
+  if (data.phase === 'CLEARED' && typeof data.payload === 'string' && remaining > 0) grant(data.payload, remaining);
+  else closeGate(data.phase === 'CLEARED' ? 'LEASE EXPIRED' : data.phase);
+  revision = data.revision;
+  el('detail').textContent = data.faults.join('  ·  ');
+  el('rounds').textContent = data.rounds + '/3 rounds';
+  document.querySelectorAll('.meter b').forEach((b,i) => b.className = i < data.rounds ? 'on' : '');
+  cells.forEach((row,i) => row.forEach((cell,j) => {
+    const code = data.rows[i] && data.rows[i][j];
+    cell.textContent = reasons[code] || '—';
+    cell.className = code === 'G' ? 'good' : code ? 'bad' : 'unseen';
+  }));
+  el('summary').textContent = data.checks.toLocaleString() + ' audit cycles';
+  if (data.logs.length && data.logs[data.logs.length-1][0] !== lastLog) {
+    lastLog = data.logs[data.logs.length-1][0];
+    const items = data.logs.slice(-14).reverse().map(([,t,level,msg]) => {
+      const row = document.createElement('div');
+      row.className = 'entry '+level.toLowerCase();
+      for (const [tag,value] of [['time','+'+t.toFixed(2)],['strong',level],['span',msg]]) {
+        const part = document.createElement(tag); part.textContent = value; row.append(part);
+      }
+      return row;
+    });
+    el('journal').replaceChildren(...items);
+  }
+}
+async function poll() {
+  while (true) {
+    if (document.hidden) {await new Promise(r => setTimeout(r,100)); continue;}
+    const current = epoch, started = performance.now();
+    request = new AbortController();
+    const timeout = setTimeout(() => request.abort(), 350);
+    try {
+      const response = await fetch('/state?after='+revision,{cache:'no-store',signal:request.signal});
+      if (!response.ok) throw Error();
+      const data = await response.json();
+      if (current === epoch && !document.hidden) render(data, started);
+    } catch {
+      offline('Telemetry link unavailable. Awaiting the flight director.');
+      await new Promise(r => setTimeout(r,120));
+    } finally {clearTimeout(timeout);}
+  }
+}
+function suspend() {
+  epoch++; if (request) request.abort(); revision = -1;
+  offline('Display suspended. A fresh lease is required.');
+}
+document.addEventListener('visibilitychange', () => {if (document.hidden) suspend();});
+window.addEventListener('pagehide', suspend);
+poll();
+</script>
+</html>

@@ -1,0 +1,52 @@
+#!/bin/sh
+# The bootstrap is also the launcher. exec preserves the PID and foreground signals.
+set -eu
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [ "$(uname -s)" != Linux ]; then
+    echo "Launch hold: this program requires Linux." >&2
+    exit 1
+fi
+if command -v apt-get >/dev/null; then
+    install='apt-get install -y'; py=python3; js=nodejs; pl=perl
+elif command -v dnf >/dev/null; then
+    install='dnf install -y'; py=python3; js=nodejs; pl='perl-interpreter perl\(Digest::SHA\) perl\(Time::HiRes\) perl\(Errno\) perl\(Fcntl\)'
+elif command -v apk >/dev/null; then
+    install='apk add'; py=python3; js=nodejs; pl=perl
+elif command -v pacman >/dev/null; then
+    install='pacman -S --needed'; py=python; js=nodejs; pl=perl
+elif command -v zypper >/dev/null; then
+    install='zypper install'; py=python3; js=nodejs; pl=perl
+elif command -v xbps-install >/dev/null; then
+    install='xbps-install -S'; py=python3; js=nodejs; pl=perl
+elif command -v emerge >/dev/null; then
+    install='emerge'; py=dev-lang/python; js=net-libs/nodejs; pl=dev-lang/perl
+else
+    # A portable environment for distributions without a recognized system PM.
+    install='nix-env -iA'; py=nixpkgs.python3; js=nixpkgs.nodejs; pl=nixpkgs.perl
+fi
+if [ "$(id -u)" != 0 ] && [ "$install" != 'nix-env -iA' ]; then
+    if command -v sudo >/dev/null; then install="sudo $install"
+    elif command -v doas >/dev/null; then install="doas $install"
+    else
+        as_root=1
+    fi
+fi
+missing=0
+advice() {
+    missing=1
+    if [ "${as_root:-0}" = 1 ]; then
+        echo "$1 needs installation. Run: su -c '$install $2'" >&2
+    else
+        echo "$1 needs installation. Run: $install $2" >&2
+    fi
+}
+python3 -S -c 'import sys,os; sys.exit(sys.version_info < (3,8) or not hasattr(os,"memfd_create"))' 2>/dev/null || advice 'Python 3.8+' "$py"
+perl -M5.016 -MDigest::SHA -MTime::HiRes=CLOCK_MONOTONIC -MFcntl -MErrno -e 1 2>/dev/null || advice 'Perl 5.16+ and core modules' "$pl"
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 12 ? 1 : 0)' 2>/dev/null || advice 'Node.js 12+' "$js"
+[ "$missing" -eq 0 ] || exit 1
+if [ "${1:-}" = --check ]; then
+    echo 'Preflight complete. Python, Perl, and Node.js are ready.'
+    exit 0
+fi
+exec python3 -S "$(dirname "$0")/main.py" "$@"

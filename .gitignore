@@ -1,0 +1,7 @@
+# build outputs and run state produced by the entries
+build/
+run/
+__pycache__/
+*.pyc
+node_modules/
+.gocache/

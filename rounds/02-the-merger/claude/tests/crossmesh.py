@@ -15,6 +15,7 @@ build), the terminal curtain against a frozen or killed UI, and the live protoco
 """
 from __future__ import annotations
 
+import ctypes
 import fcntl
 import json
 import os
@@ -22,6 +23,7 @@ import pty
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -395,6 +397,106 @@ print("OK" if ok and bad == "H" else f"FAIL {m.checksum(b'Hello, World!')} {bad}
            if out.stdout.strip() == "OK" else (out.stdout + out.stderr).strip()[-200:])
 
 
+def suite_death_layers():
+    """Round-2 fix: greeting-control's workers relied on PDEATHSIG alone. Each new layer is proven on its
+    own here, with PDEATHSIG deliberately NOT armed, against round 1's originals as the 'before'."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER: orphans are reparented to us, so we can watch them
+    original = os.path.normpath(os.path.join(ROOT, "..", "..", "01-ocd-hello-world", "codex", "greeting-control"))
+    merged = os.path.join(ROOT, "greeting-control")
+
+    def gone_within(pid, limit):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < limit:
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                    return time.monotonic() - t0
+            except ChildProcessError:
+                if not alive({pid}):
+                    return time.monotonic() - t0
+            time.sleep(0.005)
+        return None
+
+    def trial(tree, runtime, src, layer):
+        fd = os.memfd_create("flight-copy-probe")
+        os.write(fd, b"Hello, World!")
+        py_end, w_py = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        peer_end, w_peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        for sk in (py_end, w_py, peer_end, w_peer):  # exactly as greeting-control's launcher hands them over
+            sk.setblocking(False)
+        worker = [runtime, os.path.join(tree, src), str(fd), str(w_py.fileno()), str(w_peer.fileno())]
+        keep = (fd, w_py.fileno(), w_peer.fileno())
+        mid = None
+        try:
+            if layer == "parent check":  # a middleman parent; the director link stays open the whole time
+                mid = subprocess.Popen(["sh", "-c", '"$@" & wait', "sh", *worker], pass_fds=keep,
+                                       stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                for _ in range(200):
+                    kids = descendants(mid.pid)
+                    if kids:
+                        break
+                    time.sleep(0.01)
+                pid = min(kids)
+            else:  # we are the parent and stay alive; only the director's end of the link closes
+                w = subprocess.Popen(worker, pass_fds=keep, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                pid = w.pid
+            os.close(fd)
+            w_py.close()
+            w_peer.close()
+            time.sleep(0.6)  # control: a silent director is NOT a reason to exit on its own
+            if not alive({pid}):
+                return "exited before the trigger"
+            if layer == "parent check":
+                os.kill(mid.pid, signal.SIGKILL)
+                mid.wait()
+            else:
+                py_end.close()
+            dt = gone_within(pid, 2.0)
+            if dt is None:
+                os.kill(pid, signal.SIGKILL)
+                gone_within(pid, 1.0)
+                return None
+            return dt
+        finally:
+            py_end.close()
+            peer_end.close()
+
+    for runtime, src, lang in (("perl", "inspector.pl", "Perl"), ("node", "auditor.js", "Node.js")):
+        for layer, what in (("parent check", "its parent was SIGKILLed (worker reparented)"),
+                            ("director link", "Python's end of its link closed")):
+            after = trial(merged, runtime, src, layer)
+            before = trial(original, runtime, src, layer) if os.path.isdir(original) else "n/a"
+            ok = isinstance(after, float)
+            b = "round-1 original still running 2 s later" if before is None else (
+                f"round-1 original exited in {before * 1000:.0f} ms" if isinstance(before, float) else str(before))
+            record(f"{lang} death layer without PDEATHSIG: {layer} (round-1 bug)", ok,
+                   f"{what}: merged {lang} exited in {after * 1000:.0f} ms; {b}" if ok else f"merged: {after}; {b}")
+
+
+def suite_freeze_python():
+    """The merged Python is the only process that belongs to both meshes; all five others watch it."""
+    r = Run()
+    try:
+        if not greeted(r):
+            record("freeze the merged Python (the only node in both meshes)", False, "never greeted")
+            return
+        m = r.mark()
+        os.kill(r.p.pid, signal.SIGSTOP)
+        time.sleep(2.0)
+        os.kill(r.p.pid, signal.SIGCONT)
+        back = greeted(r, 15, m)
+        hm_seen = r.observers(r"py is (LATE|DEAD)", m)
+        gc_seen = sorted({w for w in ("Perl", "Node.js") if r.wait_for(rf"{re.escape(w)} vetoes Python", 0, m)})
+        mine = r.wait_for(r"EVENT py: .*(MINE|my own)", 0, m)
+        ok = back and set(hm_seen) >= {"rs", "c", "go"} and gc_seen == ["Node.js", "Perl"]
+        record("freeze the merged Python (the only node in both meshes)", ok,
+               f"SIGSTOP 2 s: Rust, C and Go reported py over HB1, Perl and Node.js vetoed Python over HG1; "
+               f"on thaw Python {'blamed its own stall and ' if mine else ''}re-certified, greeting back"
+               if ok else f"back={back} hm={hm_seen} gc={gc_seen}")
+    finally:
+        r.stop()
+
+
 def leftovers(root):
     """Every live process whose command line points into this tree (nodes, workers, tethers, helpers)."""
     out = []
@@ -518,15 +620,22 @@ def suite_curtain():
                f"SIGSTOP the UI with the greeting on screen: the curtain overwrote it {dt * 1000:.0f} ms later"
                if dt is not None else "the greeting stayed on screen")
         os.kill(p.pid, signal.SIGCONT)
-        wait_for("Hello, World!", len(text()), 10)
+        mark = len(text())
+        if wait_for("Hello, World!", mark, 20) is None:
+            record("curtain vs. kill -9 of the UI (round-1 bug)", False, "the greeting never came back after the thaw")
+            return
         time.sleep(0.5)
         n = len(text())
+        if "Hello, World!" not in text()[max(mark, n - 6000):]:
+            record("curtain vs. kill -9 of the UI (round-1 bug)", False, "the greeting was not on screen at kill time")
+            return
         os.kill(p.pid, signal.SIGKILL)
         p.wait()
         dt = wait_for("WITHDRAWN BY THE CURTAIN", n, 3)
+        tail = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", " ", text()[n - 1500:])[-400:]
         record("curtain vs. kill -9 of the UI (round-1 bug)", dt is not None,
                f"the curtain overwrote the greeting {dt * 1000:.0f} ms after SIGKILL" if dt is not None
-               else "the greeting stayed on screen")
+               else f"the greeting stayed on screen; screen tail: {' '.join(tail.split())}")
     finally:
         if p.poll() is None:
             p.kill()
@@ -538,7 +647,9 @@ def suite_curtain():
 def main():
     print("merged system: cross-mesh suite", flush=True)
     suite_sha256()
+    suite_death_layers()
     suite_live()
+    suite_freeze_python()
     suite_gc_death()
     suite_mid_recovery()
     suite_curtain()

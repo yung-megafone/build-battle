@@ -16,6 +16,9 @@ import time
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+# Merged system: launch the ONE merged program through greeting-control's launcher
+# contract (flight log, exit status 0 on signals). Only HOW the system starts changed.
+LAUNCHER = ROOT.parent / "run"
 ORIGINAL = b"Hello, World!"
 NAMES = ("Python", "Perl", "Node.js")
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -65,7 +68,7 @@ class Flight:
                 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
             setup.update(stdin=slave, preexec_fn=controlling_tty)
-        self.proc = subprocess.Popen([str(ROOT / "run")], stdout=self.output,
+        self.proc = subprocess.Popen([str(LAUNCHER)], stdout=self.output,
                                      stderr=subprocess.STDOUT, **setup)
         self.workers = []
         self.url = None
@@ -179,6 +182,11 @@ def drill_deaths():
     for i in (1, 2):
         with Flight() as f:
             f.ready().clear()
+            # Merged system: Python also parents the hello-mesh nodes. The original check
+            # "Python's children are exactly the surviving worker" becomes "exactly what it
+            # was before the kill, minus the killed worker": still no respawn, no extras.
+            before = children_of(f.pids[0])
+            assert set(f.workers) <= before, before
             os.kill(f.pids[i], signal.SIGKILL)
             other = 3 - i
             f.expect(lambda d: d["rows"][0][i] == "X" and d["rows"][other][i] == "X"
@@ -186,7 +194,7 @@ def drill_deaths():
                          "two independent exit vetoes")
             time.sleep(0.65)
             assert f.state()["payload"] is None and f.proc.poll() is None
-            assert children_of(f.pids[0]) == {f.pids[other]}
+            assert children_of(f.pids[0]) == before - {f.pids[i]}
             assert "Python vetoes " + NAMES[i] in f.log()
             print(f"PASS  {NAMES[i]} killed, named by both survivors, no respawn")
 

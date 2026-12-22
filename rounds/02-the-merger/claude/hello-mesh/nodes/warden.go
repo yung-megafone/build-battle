@@ -30,6 +30,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -98,6 +99,7 @@ type node struct {
 	start                              time.Time
 	t0                                 float64
 	ppid                               int
+	xm                                 *xmesh
 }
 
 var stdout = bufio.NewWriter(os.Stdout)
@@ -242,6 +244,10 @@ func (n *node) handlePacket(raw []byte, from *net.UDPAddr, now float64) {
 		return
 	}
 	text := string(raw)
+	if n.xm != nil && strings.HasPrefix(text, "XM1|") {
+		n.handleXM(text, from, now)
+		return
+	}
 	bar := strings.LastIndexByte(text, '|')
 	if bar < 0 {
 		n.raiseAlarm(now, "malformed packet")
@@ -362,6 +368,10 @@ func (n *node) evaluate(now float64) {
 	if n.reconFail && why == "" {
 		why = "RECON shares do not add up"
 	}
+	// Cross-mesh evidence joins the decision, AFTER every hello-mesh check.
+	if xwhy := n.xevaluate(now); why == "" {
+		why = xwhy
+	}
 
 	was := n.consent
 	if why != "" {
@@ -446,6 +456,11 @@ func (n *node) sendBeat() {
 			verd = append(verd, p.name+"="+n.status(i, now).String())
 		}
 	}
+	if n.xm != nil {
+		for i, p := range n.xm.peers {
+			verd = append(verd, p.name+"="+n.xstatus(i, now).String())
+		}
+	}
 	c := 0
 	if n.consent {
 		c = 1
@@ -458,6 +473,305 @@ func (n *node) sendBeat() {
 		if i != n.me && p.port > 0 {
 			n.conn.WriteToUDP(msg, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: p.port})
 		}
+	}
+	zeroize(msg)
+}
+
+// ---------------------------------------------------------------------------
+// XM1: the cross-mesh link to the greeting-control crew (merged system only).
+// Optional: without xkey/xpeers in CONFIG this node is pure hello-mesh.
+// XM1 = HB1's HMAC, generation and share evidence + HG1's monotonic stamps,
+// actual payload bytes, vote rows and return receipts.
+// ---------------------------------------------------------------------------
+type xstat int
+
+const (
+	xsOK xstat = iota
+	xsWait
+	xsLate
+	xsDead
+	xsBytes
+	xsClaim
+	xsFrame
+	xsSeq
+	xsRcpt
+)
+
+func (s xstat) String() string {
+	return [...]string{"OK", "WAIT", "LATE", "DEAD", "BYTES", "CLAIM", "FRAME", "SEQ", "RCPT"}[s]
+}
+
+type xpeer struct {
+	name       string
+	port       int
+	heard      bool
+	lastSeen   float64
+	lastSeq    uint64
+	lastStamp  int64
+	fault      xstat
+	rcpt       uint64
+	native     string
+	lastStatus xstat
+	ever       bool
+}
+
+type issuedRec struct {
+	seq uint64
+	t   float64
+}
+
+type xmesh struct {
+	gen        uint64
+	key        []byte
+	peers      []*xpeer
+	seq        uint64
+	issued     [64]issuedRec
+	alarmUntil float64
+	alarmWhy   string
+}
+
+// monoMs is CLOCK_MONOTONIC in milliseconds: the clock every process on this machine shares.
+func monoMs() int64 {
+	var ts syscall.Timespec
+	syscall.Syscall(syscall.SYS_CLOCK_GETTIME, 1, uintptr(unsafe.Pointer(&ts)), 0)
+	return int64(ts.Sec)*1000 + int64(ts.Nsec)/1000000
+}
+
+func parseXpeers(v string) ([]*xpeer, bool) {
+	var out []*xpeer
+	for _, ent := range strings.Split(v, ",") {
+		nc := strings.SplitN(ent, ":", 2)
+		if len(nc) != 2 || nc[0] == "" || len(nc[0]) > 15 || len(out) >= 4 {
+			return nil, false
+		}
+		port, err := strconv.Atoi(nc[1])
+		if err != nil || port <= 0 {
+			return nil, false
+		}
+		out = append(out, &xpeer{name: nc[0], port: port})
+	}
+	return out, len(out) > 0
+}
+
+func (n *node) xraise(now float64, why string) {
+	logf("[XM1] ALARM: %s. Withholding my share until the cross-mesh link is clean again.", why)
+	n.xm.alarmWhy = why
+	n.xm.alarmUntil = now + n.alH
+}
+
+func (n *node) xroster(s string) {
+	var gen uint64
+	var key []byte
+	var peers []*xpeer
+	okp := false
+	for _, tok := range strings.Split(s, " ") {
+		kv := strings.SplitN(tok, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		switch kv[0] {
+		case "gen":
+			gen, _ = strconv.ParseUint(kv[1], 10, 64)
+		case "key":
+			key, _ = hexN(kv[1], 32)
+		case "peers":
+			peers, okp = parseXpeers(kv[1])
+		}
+	}
+	if key == nil || !okp {
+		logf("[XM1] Ignoring a malformed XROSTER. Trust nothing.")
+		return
+	}
+	n.xm = &xmesh{gen: gen, key: key, peers: peers}
+	logf("[XM1] New cross-mesh generation %d: %d foreign peers rostered, fresh key. Re-certifying the border.", gen, len(peers))
+}
+
+func (n *node) xstatus(i int, now float64) xstat {
+	p := n.xm.peers[i]
+	switch {
+	case !p.heard:
+		return xsWait
+	case now-p.lastSeen > n.dead:
+		return xsDead
+	case now-p.lastSeen > n.late:
+		return xsLate
+	case p.fault != xsOK:
+		return p.fault
+	}
+	// HG1's return receipt: my outbound path to this peer must work as well.
+	if p.rcpt != 0 {
+		for _, r := range n.xm.issued {
+			if r.seq == p.rcpt {
+				if now-r.t <= n.late {
+					return xsOK
+				}
+				return xsRcpt
+			}
+		}
+	}
+	return xsRcpt
+}
+
+func (n *node) handleXM(text string, from *net.UDPAddr, now float64) {
+	bar := strings.LastIndexByte(text, '|')
+	if bar < 0 {
+		n.xraise(now, "malformed XM1 frame")
+		return
+	}
+	body, macHex := text[:bar], text[bar+1:]
+	claimed := "?"
+	if parts := strings.SplitN(body, "|", 4); len(parts) >= 3 {
+		claimed = parts[2]
+		if len(claimed) > 15 {
+			claimed = claimed[:15]
+		}
+	}
+	got, ok := hexN(macHex, 32)
+	if !ok || !ctEq(got, mac(n.xm.key, []byte(body))) {
+		n.xraise(now, fmt.Sprintf("FORGED XM1 frame claiming to be '%s' (bad HMAC)", claimed))
+		return
+	}
+	f := strings.Split(body, "|")
+	if len(f) != 11 {
+		n.xraise(now, "authenticated but malformed XM1 frame")
+		return
+	}
+	if g, err := strconv.ParseUint(f[1], 10, 64); err != nil || g != n.xm.gen {
+		return // a ghost from an older cross generation
+	}
+	var p *xpeer
+	for _, q := range n.xm.peers {
+		if q.name == f[2] {
+			p = q
+		}
+	}
+	if p == nil {
+		n.xraise(now, fmt.Sprintf("XM1 frame from unknown sender '%s'", claimed))
+		return
+	}
+	if from.Port != p.port {
+		n.xraise(now, fmt.Sprintf("'%s' spoke XM1 from the wrong port (%d, expected %d)", p.name, from.Port, p.port))
+		return
+	}
+	seq, _ := strconv.ParseUint(f[3], 10, 64)
+	if p.heard && seq <= p.lastSeq {
+		n.xraise(now, fmt.Sprintf("REPLAYED XM1 frame from '%s' (seq %d <= %d)", p.name, seq, p.lastSeq))
+		return
+	}
+	stamp, err := strconv.ParseInt(f[4], 10, 64)
+	p.heard, p.lastSeen, p.lastSeq = true, now, seq
+	if err != nil || stamp > monoMs() || stamp < p.lastStamp {
+		p.fault = xsSeq
+		return
+	}
+	p.lastStamp = stamp
+	// HG1-style evidence: hash the bytes it actually sent; compare with MY OWN derivation.
+	if f[5] == "!" || len(f[5]) > 128 {
+		p.fault = xsBytes
+		return
+	}
+	raw := []byte{}
+	if f[5] != "-" {
+		b, ok := hexN(f[5], len(f[5])/2)
+		if !ok {
+			p.fault = xsFrame
+			return
+		}
+		raw = b
+	}
+	d := sum(raw)
+	if hex.EncodeToString(d) != f[6] {
+		p.fault = xsClaim
+		return
+	}
+	if !ctEq(raw, deriveGreeting()) || !ctEq(d, n.pexp) {
+		p.fault = xsBytes
+		return
+	}
+	if len(f[8]) != 3 || strings.Trim(f[8], "GWLXFSBHRA") != "" {
+		p.fault = xsFrame
+		return
+	}
+	p.native = f[8]
+	p.rcpt = 0
+	for _, ent := range strings.Split(f[10], ",") {
+		kv := strings.SplitN(ent, ":", 2)
+		if len(kv) == 2 && kv[0] == n.peers[n.me].name {
+			p.rcpt, _ = strconv.ParseUint(kv[1], 10, 64)
+		}
+	}
+	p.fault = xsOK
+}
+
+// xevaluate: the greeting-control crew is watched as closely as my own peers, and a veto
+// inside that crew (its HG1 vote rows) withholds my share. Returns the first reason or "".
+func (n *node) xevaluate(now float64) string {
+	if n.xm == nil {
+		return ""
+	}
+	for i, p := range n.xm.peers {
+		st := n.xstatus(i, now)
+		if !p.ever || st != p.lastStatus {
+			switch {
+			case st == xsOK && p.ever && p.lastStatus == xsWait:
+				logf("[XM1] First authenticated cross-mesh frame from %s, receipt verified. Filed under: unsettling.", p.name)
+			case st == xsOK && p.ever:
+				logf("[XM1] %s is back to OK across the mesh boundary. I am watching it twice as hard.", p.name)
+			case st != xsOK && st != xsWait:
+				logf("[XM1] %s is %s (cross-mesh evidence).", p.name, st)
+			}
+			p.lastStatus, p.ever = st, true
+		}
+	}
+	if now < n.xm.alarmUntil {
+		return "xALARM " + n.xm.alarmWhy
+	}
+	for i, p := range n.xm.peers {
+		switch st := n.xstatus(i, now); st {
+		case xsOK:
+		case xsLate, xsDead:
+			return fmt.Sprintf("xsees %s:%s %.1fs", p.name, st, now-p.lastSeen)
+		default:
+			return fmt.Sprintf("xsees %s:%s", p.name, st)
+		}
+	}
+	for _, p := range n.xm.peers {
+		if p.native != "GGG" {
+			return fmt.Sprintf("xflight %s reports %s", p.name, p.native)
+		}
+	}
+	return ""
+}
+
+// sendXM sends one XM1 frame to every greeting-control worker, signed with the cross key.
+func (n *node) sendXM() {
+	if n.xm == nil {
+		return
+	}
+	now := n.now()
+	integ := n.vault[vInteg : vInteg+gLen]
+	share := "-"
+	if n.consent {
+		share = hex.EncodeToString(n.vault[vShare : vShare+gLen])
+	}
+	var native, cross, rcpt []string
+	for i, p := range n.peers {
+		if i != n.me {
+			native = append(native, p.name+"="+n.status(i, now).String())
+		}
+	}
+	for i, p := range n.xm.peers {
+		cross = append(cross, p.name+"="+n.xstatus(i, now).String())
+		rcpt = append(rcpt, fmt.Sprintf("%s:%d", p.name, p.lastSeq))
+	}
+	n.xm.seq++
+	body := fmt.Sprintf("XM1|%d|%s|%d|%d|%s|%s|%s|%s|%s|%s", n.xm.gen, n.peers[n.me].name, n.xm.seq, monoMs(),
+		hex.EncodeToString(integ), hex.EncodeToString(sum(integ)), share,
+		strings.Join(native, ";"), strings.Join(cross, ";"), strings.Join(rcpt, ","))
+	n.xm.issued[n.xm.seq%64] = issuedRec{n.xm.seq, now}
+	msg := []byte(body + "|" + hex.EncodeToString(mac(n.xm.key, []byte(body))))
+	for _, p := range n.xm.peers {
+		n.conn.WriteToUDP(msg, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: p.port})
 	}
 	zeroize(msg)
 }
@@ -535,7 +849,10 @@ func main() {
 		os.Exit(1)
 	}
 	n := &node{beat: 0.2, late: 0.7, dead: 1.5, ttl: 0.8, orphan: 15, alH: 3, cert: 5, start: time.Now(), ppid: ppid}
-	var share, challenge []byte
+	var share, challenge, xkey []byte
+	var xgen uint64
+	var xpeers []*xpeer
+	xok := false
 	uiName, good := "", 0
 	for _, tok := range strings.Split(cfgLine[len("CONFIG "):], " ") {
 		kv := strings.SplitN(tok, "=", 2)
@@ -598,7 +915,16 @@ func main() {
 			if b, err := hex.DecodeString(v); err == nil && len(b) > 0 && len(b) <= 64 {
 				challenge = b
 			}
+		case "xgen":
+			xgen, _ = strconv.ParseUint(v, 10, 64)
+		case "xkey":
+			xkey, _ = hexN(v, 32)
+		case "xpeers":
+			xpeers, xok = parseXpeers(v)
 		}
+	}
+	if xkey != nil && xok { // merged system only
+		n.xm = &xmesh{gen: xgen, key: xkey, peers: xpeers}
 	}
 	if good != 5 || challenge == nil || n.beat <= 0 || n.late <= n.beat || n.dead <= n.late || n.cert < 1 {
 		outLine("FATAL bad-config")
@@ -706,6 +1032,8 @@ func main() {
 			if l == "SHUTDOWN" {
 				logf("Orderly shutdown requested. Zeroizing my vault on the way out.")
 				n.bye("shutdown", 0)
+			} else if strings.HasPrefix(l, "XROSTER ") {
+				n.xroster(l[len("XROSTER "):])
 			}
 		case pk := <-pkts:
 			n.handlePacket(pk.data, pk.from, n.now())
@@ -726,6 +1054,13 @@ func main() {
 					p.lastSeen = now
 				}
 			}
+			if n.xm != nil {
+				for _, p := range n.xm.peers {
+					if p.heard {
+						p.lastSeen = now
+					}
+				}
+			}
 			n.clean = 0
 			nextBeat = now
 		}
@@ -734,6 +1069,7 @@ func main() {
 		if now >= nextBeat {
 			n.evaluate(now)
 			n.sendBeat()
+			n.sendXM()
 			nextBeat += n.beat
 			if nextBeat < now {
 				nextBeat = now + n.beat

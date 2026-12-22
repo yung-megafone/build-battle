@@ -1,0 +1,18 @@
+#!/bin/sh
+# greeting-control's launcher, for the merged system. exec preserves the PID and
+# foreground signals. It checks the runtimes of BOTH meshes, then starts the one
+# merged program under greeting-control's terminal contract: a flight log that
+# never prints the greeting, and exit status 0 after Ctrl-C or SIGTERM.
+set -eu
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if [ "$(uname -s)" != Linux ]; then
+    echo "Launch hold: this program requires Linux." >&2
+    exit 1
+fi
+here="$(dirname "$0")"
+if [ "${1:-}" = --check ]; then
+    exec python3 -S "$here/main.py" --check
+fi
+python3 -S "$here/main.py" --check >/dev/null 2>&1 || exec python3 -S "$here/main.py" --check
+exec python3 "$here/main.py" --profile=flight "$@"

@@ -352,6 +352,47 @@ static int wait_line(char *out, size_t cap, double timeout) {
 /* ======================================================================== */
 /*  Configuration                                                            */
 /* ======================================================================== */
+/* XM1 state (the cross-mesh link; see the XM1 section below) */
+#define XMAX 4
+#define XISS 64
+enum { XS_OK = 0, XS_WAIT, XS_LATE, XS_DEAD, XS_BYTES, XS_CLAIM, XS_SHARE, XS_FRAME, XS_SEQ, XS_RCPT };
+static const char *XS_NAME[] = {"OK", "WAIT", "LATE", "DEAD", "BYTES", "CLAIM", "SHARE", "FRAME", "SEQ", "RCPT"};
+typedef struct {
+    char name[NAME_CAP];
+    int port, heard, fault, last_status;
+    double last_seen;
+    uint64_t last_seq, rcpt;
+    long long last_stamp;
+    char native[8];
+} xpeer_t;
+static xpeer_t XP[XMAX];
+static int NXP = 0, XM_ON = 0;
+static unsigned long XGEN = 0;
+static uint8_t XKEY[32];
+static uint64_t XSEQ = 0;
+static uint64_t XISS_SEQ[XISS];
+static double XISS_T[XISS];
+static double XALARM_UNTIL = 0;
+static char XALARM_WHY[96] = "";
+
+static int parse_xpeers(char *v) {
+    char *save = NULL;
+    NXP = 0;
+    for (char *tok = strtok_r(v, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        char *colon = strchr(tok, ':');
+        if (!colon || NXP >= XMAX) return -1;
+        *colon = 0;
+        if (!*tok || strlen(tok) >= NAME_CAP) return -1;
+        memset(&XP[NXP], 0, sizeof XP[NXP]);
+        strcpy(XP[NXP].name, tok);
+        XP[NXP].port = atoi(colon + 1);
+        XP[NXP].last_status = -1;
+        if (XP[NXP].port <= 0) return -1;
+        NXP++;
+    }
+    return NXP > 0 ? 0 : -1;
+}
+
 static int find_peer(const char *name) {
     for (int i = 0; i < NP; i++)
         if (strcmp(P[i].name, name) == 0) return i;
@@ -377,7 +418,7 @@ static int parse_nodes(char *v) {
 static int parse_config(char *line, const char *myname, char *ui_name, uint8_t *share_out) {
     if (strncmp(line, "CONFIG ", 7) != 0) return -1;
     char *save = NULL;
-    int got_key = 0, got_pexp = 0, got_share = 0, got_nodes = 0, got_name = 0;
+    int got_key = 0, got_pexp = 0, got_share = 0, got_nodes = 0, got_name = 0, got_xkey = 0, got_xpeers = 0;
     for (char *tok = strtok_r(line + 7, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
         char *eq = strchr(tok, '=');
         if (!eq) continue;
@@ -398,6 +439,9 @@ static int parse_config(char *line, const char *myname, char *ui_name, uint8_t *
         else if (!strcmp(k, "orphan")) ORPHAN = atof(v) / 1000.0;
         else if (!strcmp(k, "alarm")) ALARM_HOLD = atof(v) / 1000.0;
         else if (!strcmp(k, "cert")) CERT = atoi(v);
+        else if (!strcmp(k, "xgen")) XGEN = strtoul(v, NULL, 10);
+        else if (!strcmp(k, "xkey")) got_xkey = from_hex(v, XKEY, 32) == 0;
+        else if (!strcmp(k, "xpeers")) got_xpeers = parse_xpeers(v) == 0;
         else if (!strcmp(k, "challenge")) {
             size_t n = strlen(v) / 2;
             if (n == 0 || n > sizeof CHALLENGE || from_hex(v, CHALLENGE, n) != 0) return -1;
@@ -406,6 +450,7 @@ static int parse_config(char *line, const char *myname, char *ui_name, uint8_t *
     }
     if (!(got_key && got_pexp && got_share && got_nodes && got_name && CHALLENGE_LEN)) return -1;
     if (BEAT <= 0 || LATE <= BEAT || DEAD <= LATE || CERT < 1) return -1;
+    XM_ON = got_xkey && got_xpeers; /* merged system only */
     return 0;
 }
 
@@ -484,12 +529,140 @@ static int split_fields(char *s, char sep, char **f, int maxf) {
     return n;
 }
 
+/* ======================================================================== */
+/*  XM1: the cross-mesh link to the greeting-control crew (merged system).   */
+/*  Optional: without xkey/xpeers in CONFIG this node is pure hello-mesh.    */
+/*  XM1 = HB1's HMAC, generation and share evidence + HG1's monotonic        */
+/*  stamps, actual payload bytes, vote rows and return receipts.             */
+/* ======================================================================== */
+static int xfind(const char *n) {
+    for (int i = 0; i < NXP; i++)
+        if (!strcmp(XP[i].name, n)) return i;
+    return -1;
+}
+
+static void xraise(double now, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(XALARM_WHY, sizeof XALARM_WHY, fmt, ap);
+    va_end(ap);
+    XALARM_UNTIL = now + ALARM_HOLD;
+    LOG("[XM1] ALARM: %s. Withholding my share until the cross-mesh link is clean again.", XALARM_WHY);
+}
+
+/* "XROSTER gen=N key=<hex> peers=pl:port,js:port": the other crew was replaced. */
+static void xroster(char *s) {
+    char *save = NULL;
+    unsigned long gen = 0;
+    int ok_key = 0, ok_peers = 0;
+    uint8_t key[32];
+    for (char *tok = strtok_r(s, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+        char *eq = strchr(tok, '=');
+        if (!eq) continue;
+        *eq = 0;
+        if (!strcmp(tok, "gen")) gen = strtoul(eq + 1, NULL, 10);
+        else if (!strcmp(tok, "key")) ok_key = from_hex(eq + 1, key, 32) == 0;
+        else if (!strcmp(tok, "peers")) ok_peers = parse_xpeers(eq + 1) == 0;
+    }
+    if (!ok_key || !ok_peers) { LOG("[XM1] Ignoring a malformed XROSTER. Trust nothing."); return; }
+    memcpy(XKEY, key, 32);
+    zeroize(key, sizeof key);
+    XGEN = gen;
+    XM_ON = 1;
+    XALARM_UNTIL = 0;
+    LOG("[XM1] New cross-mesh generation %lu: %d foreign peers rostered, fresh key. Re-certifying the border.", XGEN, NXP);
+}
+
+static int xstatus(int i, double now) {
+    if (!XP[i].heard) return XS_WAIT;
+    double age = now - XP[i].last_seen;
+    if (age > DEAD) return XS_DEAD;
+    if (age > LATE) return XS_LATE;
+    if (XP[i].fault) return XP[i].fault;
+    /* HG1's return receipt: my outbound path to this peer must work as well. */
+    if (XP[i].rcpt)
+        for (int k = 0; k < XISS; k++)
+            if (XISS_SEQ[k] == XP[i].rcpt) return now - XISS_T[k] <= LATE ? XS_OK : XS_RCPT;
+    return XS_RCPT;
+}
+
+static void handle_xm(char *buf, const struct sockaddr_in *from, double now) {
+    char *bar = strrchr(buf, '|');
+    if (!bar) { xraise(now, "malformed XM1 frame"); return; }
+    *bar = 0;
+    const char *mac_hex = bar + 1;
+    size_t body_len = strlen(buf);
+    char claimed[NAME_CAP] = "?";
+    {
+        const char *p1 = strchr(buf, '|');
+        const char *p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+        const char *p3 = p2 ? strchr(p2 + 1, '|') : NULL;
+        if (p2 && p3 && (size_t)(p3 - p2 - 1) < NAME_CAP) {
+            memcpy(claimed, p2 + 1, (size_t)(p3 - p2 - 1));
+            claimed[p3 - p2 - 1] = 0;
+        }
+    }
+    uint8_t got[32], want[32];
+    hmac_sha256(XKEY, 32, (const uint8_t *)buf, body_len, want);
+    if (from_hex(mac_hex, got, 32) != 0 || !ct_eq(got, want, 32)) {
+        xraise(now, "FORGED XM1 frame claiming to be '%s' (bad HMAC)", claimed);
+        return;
+    }
+    char *f[12];
+    if (split_fields(buf, '|', f, 12) != 11) { xraise(now, "authenticated but malformed XM1 frame"); return; }
+    if (strtoul(f[1], NULL, 10) != XGEN) return; /* a ghost from an older cross generation */
+    int s = xfind(f[2]);
+    if (s < 0) { xraise(now, "XM1 frame from unknown sender '%s'", claimed); return; }
+    if (ntohs(from->sin_port) != XP[s].port) {
+        xraise(now, "'%s' spoke XM1 from the wrong port (%d, expected %d)", XP[s].name, ntohs(from->sin_port), XP[s].port);
+        return;
+    }
+    uint64_t seq = strtoull(f[3], NULL, 10);
+    if (XP[s].heard && seq <= XP[s].last_seq) {
+        xraise(now, "REPLAYED XM1 frame from '%s' (seq %llu <= %llu)", XP[s].name,
+               (unsigned long long)seq, (unsigned long long)XP[s].last_seq);
+        return;
+    }
+    long long stamp = strtoll(f[4], NULL, 10);
+    XP[s].heard = 1;
+    XP[s].last_seen = now;
+    XP[s].last_seq = seq;
+    if (stamp > (long long)(now * 1000.0) || stamp < XP[s].last_stamp) { XP[s].fault = XS_SEQ; return; }
+    XP[s].last_stamp = stamp;
+
+    /* HG1-style evidence: the sender's actual bytes, which I hash myself and compare
+     * with MY OWN derivation, not with anything the sender claims. */
+    uint8_t raw[64], d[32], ref[G_LEN];
+    char dh[65];
+    size_t blen = strlen(f[5]), n = 0;
+    if (!strcmp(f[5], "!") || blen > 128 || blen % 2) { XP[s].fault = XS_BYTES; return; }
+    if (strcmp(f[5], "-") != 0) {
+        n = blen / 2;
+        if (from_hex(f[5], raw, n) != 0) { XP[s].fault = XS_FRAME; return; }
+    }
+    sha256(raw, n, d);
+    to_hex(d, 32, dh);
+    if (strcmp(dh, f[6]) != 0) { XP[s].fault = XS_CLAIM; return; }
+    derive_greeting(ref);
+    if (n != G_LEN || !ct_eq(raw, ref, G_LEN) || !ct_eq(d, PEXP, 32)) { XP[s].fault = XS_BYTES; return; }
+    if (strlen(f[8]) != 3 || strspn(f[8], "GWLXFSBHRA") != 3) { XP[s].fault = XS_FRAME; return; }
+    memcpy(XP[s].native, f[8], 4);
+    XP[s].rcpt = 0;
+    char *save = NULL;
+    for (char *tok = strtok_r(f[10], ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        char *colon = strchr(tok, ':');
+        if (colon && (*colon = 0, !strcmp(tok, P[ME].name))) XP[s].rcpt = strtoull(colon + 1, NULL, 10);
+    }
+    XP[s].fault = XS_OK;
+}
+
 static void handle_packet(const char *raw, size_t len, const struct sockaddr_in *from, double now) {
     char buf[MSG_CAP + 1];
     if (len == 0 || len > MSG_CAP) { raise_alarm(now, "oversized/empty packet"); return; }
     memcpy(buf, raw, len);
     buf[len] = 0;
     if (from->sin_addr.s_addr != htonl(INADDR_LOOPBACK)) { raise_alarm(now, "packet from non-loopback address"); return; }
+    if (XM_ON && len > 4 && memcmp(buf, "XM1|", 4) == 0) { handle_xm(buf, from, now); return; }
 
     char *bar = strrchr(buf, '|');
     if (!bar) { raise_alarm(now, "malformed packet"); return; }
@@ -597,6 +770,35 @@ static void evaluate(double now) {
 
     if (RECON_FAIL && !why[0]) snprintf(why, sizeof why, "RECON shares do not add up");
 
+    /* Merged system: the greeting-control crew is watched as closely as my own peers,
+     * and any veto inside that crew (reported in its HG1 vote rows) withholds my share,
+     * so a greeting-control veto is enforced by math, not by anyone's good manners. */
+    if (XM_ON) {
+        for (int i = 0; i < NXP; i++) {
+            int st = xstatus(i, now);
+            if (st != XP[i].last_status) {
+                if (st == XS_OK && XP[i].last_status == XS_WAIT)
+                    LOG("[XM1] First authenticated cross-mesh frame from %.15s, receipt verified. The other mesh exists. Noted.", XP[i].name);
+                else if (st == XS_OK && XP[i].last_status > 0)
+                    LOG("[XM1] %.15s is back to OK across the mesh boundary. Still watching.", XP[i].name);
+                else if (st != XS_OK && st != XS_WAIT)
+                    LOG("[XM1] %.15s is %s (cross-mesh evidence).", XP[i].name, XS_NAME[st]);
+                XP[i].last_status = st;
+            }
+        }
+        if (!why[0] && now < XALARM_UNTIL) snprintf(why, sizeof why, "xALARM %.80s", XALARM_WHY);
+        for (int i = 0; i < NXP && !why[0]; i++) {
+            int st = xstatus(i, now);
+            if (st == XS_LATE || st == XS_DEAD)
+                snprintf(why, sizeof why, "xsees %.15s:%s %.1fs", XP[i].name, XS_NAME[st], now - XP[i].last_seen);
+            else if (st != XS_OK)
+                snprintf(why, sizeof why, "xsees %.15s:%s", XP[i].name, XS_NAME[st]);
+        }
+        for (int i = 0; i < NXP && !why[0]; i++)
+            if (strspn(XP[i].native, "G") != 3)
+                snprintf(why, sizeof why, "xflight %.15s reports %.3s", XP[i].name, XP[i].native);
+    }
+
     int was = CONSENT;
     if (why[0]) { CLEAN = 0; CONSENT = 0; snprintf(REASON, sizeof REASON, "%s", why); }
     else {
@@ -661,6 +863,11 @@ static void send_beat(void) {
         if (n < 0 || (size_t)n >= sizeof verd - off) break;
         off += (size_t)n;
     }
+    for (int i = 0; XM_ON && i < NXP; i++) {
+        int n = snprintf(verd + off, sizeof verd - off, ";%s=%s", XP[i].name, XS_NAME[xstatus(i, now)]);
+        if (n < 0 || (size_t)n >= sizeof verd - off) break;
+        off += (size_t)n;
+    }
     for (char *p = REASON; *p; p++) if (*p == '|') *p = '/';
 
     SEQ++;
@@ -680,6 +887,54 @@ static void send_beat(void) {
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         to.sin_port = htons((uint16_t)P[i].port);
+        sendto(SOCK, msg, (size_t)ml, 0, (struct sockaddr *)&to, sizeof to);
+    }
+    zeroize(msg, sizeof msg);
+}
+
+/* One XM1 frame to every greeting-control worker, signed with the cross key. */
+static void send_xm(void) {
+    double now = now_s();
+    char bytes[2 * G_LEN + 1], claim[65], share[2 * G_LEN + 1], native[256] = "", cross[128] = "", rcpt[128] = "";
+    char body[MSG_CAP], msg[MSG_CAP + 80], machex[65];
+    uint8_t d[32], mac[32];
+    to_hex(VAULT + V_INTEG, G_LEN, bytes); /* my actual integrity copy, offered the HG1 way */
+    sha256(VAULT + V_INTEG, G_LEN, d);
+    to_hex(d, 32, claim);
+    if (CONSENT) to_hex(VAULT + V_SHARE, G_LEN, share);
+    else strcpy(share, "-");
+    size_t o1 = 0, o2 = 0, o3 = 0;
+    for (int i = 0; i < NP; i++) {
+        if (i == ME) continue;
+        int n = snprintf(native + o1, sizeof native - o1, "%s%s=%s", o1 ? ";" : "", P[i].name, ST_NAME[peer_status(i, now)]);
+        if (n < 0 || (size_t)n >= sizeof native - o1) break;
+        o1 += (size_t)n;
+    }
+    for (int i = 0; i < NXP; i++) {
+        int n = snprintf(cross + o2, sizeof cross - o2, "%s%s=%s", o2 ? ";" : "", XP[i].name, XS_NAME[xstatus(i, now)]);
+        if (n < 0 || (size_t)n >= sizeof cross - o2) break;
+        o2 += (size_t)n;
+        n = snprintf(rcpt + o3, sizeof rcpt - o3, "%s%s:%llu", o3 ? "," : "", XP[i].name, (unsigned long long)XP[i].last_seq);
+        if (n < 0 || (size_t)n >= sizeof rcpt - o3) break;
+        o3 += (size_t)n;
+    }
+    XSEQ++;
+    int bl = snprintf(body, sizeof body, "XM1|%lu|%s|%llu|%lld|%s|%s|%s|%s|%s|%s", XGEN, P[ME].name,
+                      (unsigned long long)XSEQ, (long long)(now * 1000.0), bytes, claim, share, native, cross, rcpt);
+    zeroize(share, sizeof share);
+    if (bl < 0 || (size_t)bl >= sizeof body) return;
+    hmac_sha256(XKEY, 32, (const uint8_t *)body, (size_t)bl, mac);
+    to_hex(mac, 32, machex);
+    int ml = snprintf(msg, sizeof msg, "%s|%s", body, machex);
+    zeroize(body, sizeof body);
+    XISS_SEQ[XSEQ % XISS] = XSEQ;
+    XISS_T[XSEQ % XISS] = now;
+    for (int i = 0; i < NXP; i++) {
+        struct sockaddr_in to;
+        memset(&to, 0, sizeof to);
+        to.sin_family = AF_INET;
+        to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        to.sin_port = htons((uint16_t)XP[i].port);
         sendto(SOCK, msg, (size_t)ml, 0, (struct sockaddr *)&to, sizeof to);
     }
     zeroize(msg, sizeof msg);
@@ -794,6 +1049,7 @@ int main(int argc, char **argv) {
         if (now - last_tick > STALL) {
             LOG("I blacked out for %.2fs. The silence was MINE. Re-baselining my watch and re-certifying.", now - last_tick);
             for (int i = 0; i < NP; i++) if (P[i].heard) P[i].last_seen = now;
+            for (int i = 0; i < NXP; i++) if (XP[i].heard) XP[i].last_seen = now;
             CLEAN = 0;
             next_beat = now;
         }
@@ -825,6 +1081,8 @@ int main(int argc, char **argv) {
                     if (!strcmp(line, "SHUTDOWN")) {
                         LOG("Orderly shutdown requested. Zeroizing my vault on the way out.");
                         bye("shutdown", 0);
+                    } else if (!strncmp(line, "XROSTER ", 8)) {
+                        xroster(line + 8);
                     }
                 }
             }
@@ -843,6 +1101,7 @@ int main(int argc, char **argv) {
         if (now >= next_beat) {
             evaluate(now);
             send_beat();
+            if (XM_ON) send_xm();
             next_beat += BEAT;
             if (next_beat < now) next_beat = now + BEAT;
         }

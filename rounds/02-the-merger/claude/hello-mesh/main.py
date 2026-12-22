@@ -74,6 +74,9 @@ BUDGET_REFILL_S = 120.0    # this much continuous health restores one recovery a
 
 STATUSES = ("OK", "WAIT", "LATE", "DEAD", "TAMPER")
 
+# Merged system only: a live protocol tap, TAP(proto, direction, link, frame). None = off.
+TAP = None
+
 
 # ===========================================================================
 #  Toolchains: detection, installation advice, cached hardened builds
@@ -237,7 +240,7 @@ class BuildError(Exception):
     pass
 
 
-def ensure_built(spec, tools, force, say):
+def ensure_built(spec, tools, force, say, runner=None):
     """Compile a node if its source, compiler, or binary changed. Then verify the binary hash."""
     os.makedirs(BUILD_DIR, exist_ok=True)
     out = os.path.join(BUILD_DIR, spec["bin"])
@@ -267,7 +270,7 @@ def ensure_built(spec, tools, force, say):
         env["CGO_ENABLED"] = "0"
     last_err = ""
     for cmd in build_commands(spec, tools, out):
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env, cwd=HERE)
+        r = (runner or subprocess.run)(cmd, capture_output=True, text=True, env=env, cwd=HERE)
         if r.returncode == 0 and os.path.exists(out):
             manifest[spec["name"]] = {"src_sha": src_sha, "tool": tool_ver, "bin_sha": sha256_file(out)}
             tmp = manifest_path + ".tmp"
@@ -410,6 +413,7 @@ class Mesh:
         self.flag_lie = False
         self.my_status_cache = {}
         self.stop = threading.Event()
+        self.xm = None  # merged system only: the XM1 cross-mesh link (see merge/xmesh.py)
 
     def say(self, text):
         self.say_fn("py", text)
@@ -462,6 +466,12 @@ class Mesh:
         self.say(f"{p.name} is TAMPERED ({why}). I will never trust {p.name} again this epoch.")
 
     def handle_packet(self, raw, addr, now):
+        if TAP is not None:
+            TAP("XM1" if raw[:4] == b"XM1|" else "HB1", "in", addr, raw)
+        if self.xm is not None and raw[:4] == b"XM1|":
+            with self.lock:
+                self.xm.handle(raw, addr, now, self)
+            return
         with self.lock:
             if not self.key:
                 return
@@ -561,6 +571,10 @@ class Mesh:
                         why = f"sees {name}:{st} {age:.1f}s"
             if self.recon_fail and not why:
                 why = "RECON shares do not add up"
+            if self.xm is not None:  # cross-mesh evidence, AFTER every hello-mesh check
+                xwhy = self.xm.evaluate(now, self)
+                if not why:
+                    why = xwhy
             was = self.consent
             if why:
                 self.clean, self.consent, self.reason = 0, False, why
@@ -582,6 +596,8 @@ class Mesh:
             share = bytes(self.my_share).hex() if self.consent else "-"
             verd = ";".join(f"{n}={'DEAD' if self.status(self.peers[n], now) == 'EXITED' else self.status(self.peers[n], now)}"
                             for n in self.order[1:])
+            if self.xm is not None:
+                verd += self.xm.verdicts(now)
             self.seq += 1
             body = "|".join(["HB1", str(self.epoch), self.me, str(self.seq), str(os.getpid()), "-", sdig,
                              "1" if self.consent else "0", share, verd, self.reason.replace("|", "/")])
@@ -726,6 +742,18 @@ class Mesh:
                         self.sock.sendto(msg, ("127.0.0.1", port))
                     except OSError:
                         pass
+                if TAP is not None:
+                    TAP("HB1", "out", targets, msg)
+                if self.xm is not None:
+                    with self.lock:
+                        xmsg, xports = self.xm.build(now, self)
+                    for port in xports:
+                        try:
+                            self.sock.sendto(xmsg, ("127.0.0.1", port))
+                        except OSError:
+                            pass
+                    if TAP is not None and xports:
+                        TAP("XM1", "out", xports, xmsg)
                 next_beat += BEAT_MS / 1000
                 if next_beat < now:
                     next_beat = now + BEAT_MS / 1000
@@ -854,6 +882,8 @@ class Shutdown(Exception):
 
 
 class Supervisor:
+    mesh_class = Mesh  # the merged system substitutes a subclass
+
     def __init__(self, args, specs, tools):
         self.args = args
         self.specs = specs
@@ -861,7 +891,7 @@ class Supervisor:
         self.tty = sys.stdout.isatty() and not args.plain
         self.style = Style(self.tty and not os.environ.get("NO_COLOR"))
         self.events = Events(None if self.tty else self.plain_print)
-        self.mesh = Mesh(self.say)
+        self.mesh = self.mesh_class(self.say)
         self.children = {}
         self.epoch = 0
         self.ceremonies = 0
@@ -1011,6 +1041,7 @@ class Supervisor:
             state["nodes"][name] = {"pid": c.popen.pid, "lang": c.spec["lang"],
                                     "port": self.mesh.peers[name].port if name in self.mesh.peers else 0,
                                     "exe": os.path.join(BUILD_DIR, c.spec["bin"])}
+        self.extra_state(state)
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w") as f:
             json.dump(state, f, indent=2)
@@ -1055,6 +1086,7 @@ class Supervisor:
             raise RuntimeError("XOR shares do not recombine to the greeting; refusing to deal")
         zeroize(check)
         commits = {n: hashlib.sha256(bytes(shares[n])).digest() for n in names}
+        self.on_dealt(names, commits)
         self.say("py", f"Split the greeting into {len(names)} XOR shares. Any {len(names) - 1} of them reveal NOTHING. "
                        "All of them are required. Committed to each share's SHA-256.")
         zeroize(g)
@@ -1078,7 +1110,7 @@ class Supervisor:
             cfg = (f"CONFIG name={spec['name']} epoch={self.epoch} key={key.hex()} pexp={pexp_hex} "
                    f"share={bytes(shares[spec['name']]).hex()} ui=py nodes={nodes_arg} beat={BEAT_MS} late={LATE_MS} "
                    f"dead={DEAD_MS} ttl={TTL_MS} cert={CERT_BEATS} orphan={ORPHAN_MS} alarm={ALARM_MS} "
-                   f"challenge={challenge.hex()}")
+                   f"challenge={challenge.hex()}") + self.extra_node_config(spec)
             if not child.send(cfg):
                 raise RuntimeError(f"could not hand the {spec['lang']} node its configuration")
             zeroize(shares[spec["name"]])
@@ -1099,6 +1131,7 @@ class Supervisor:
             if not c.send(roster):
                 raise RuntimeError(f"could not send the roster to the {c.spec['lang']} node")
         self.mesh.active = True
+        self.on_mesh_live()
         self.write_state()
         self.say("py", f"Full mesh live: {len(names)} nodes, {len(names) * (len(names) - 1)} directed surveillance links. "
                        f"Every node must see {CERT_BEATS} consecutive clean audits of every other node before releasing its share.")
@@ -1106,10 +1139,9 @@ class Supervisor:
         deadline = time.monotonic() + CEREMONY_CERT_TIMEOUT_S
         while time.monotonic() < deadline:
             self.check_children()
-            text, _missing = self.mesh.try_reconstruct(time.monotonic())
-            if text is not None:
-                self.say("py", "UNANIMOUS CONSENT. Every node released a verified share. "
-                               "The greeting reconstructs and its digest matches. I may now say it. Barely.")
+            verdict = self.certified(time.monotonic())
+            if verdict:
+                self.say("py", verdict)
                 return
             if any(c.exit_desc for c in self.children.values()):
                 raise RuntimeError("a node died during certification")
@@ -1117,6 +1149,53 @@ class Supervisor:
             time.sleep(0.1)
         raise RuntimeError(f"mesh failed to certify within {CEREMONY_CERT_TIMEOUT_S:.0f}s: "
                            + "; ".join(f"{n}: {r}" for n, r in self.mesh.veto_report(time.monotonic())))
+
+    # --- extension points (no-ops here; the merged system overrides them) ---------
+    def certified(self, now):
+        text, _missing = self.mesh.try_reconstruct(now)
+        if text is not None:
+            return ("UNANIMOUS CONSENT. Every node released a verified share. "
+                    "The greeting reconstructs and its digest matches. I may now say it. Barely.")
+        return None
+
+    def on_dealt(self, names, commits):
+        pass
+
+    def extra_node_config(self, spec):
+        return ""
+
+    def on_mesh_live(self):
+        pass
+
+    def extra_state(self, state):
+        pass
+
+    def tick_hook(self, now):
+        pass
+
+    def header_extra(self):
+        return ""
+
+    def extra_node_rows(self, now, cols):
+        return []
+
+    def matrix_names(self):
+        return list(self.mesh.order)
+
+    def matrix_row_stale(self, row, now):
+        mesh = self.mesh
+        return row != "py" and (not mesh.peers[row].heard or now - mesh.peers[row].last_seen > LATE_MS / 1000)
+
+    def matrix_cell(self, row, col, now, stale):
+        if row == "py":
+            return self.mesh.my_status_cache.get(col, "WAIT")
+        return self.mesh.peers[row].verdicts.get(col, "?") if not stale else "?"
+
+    def extra_panel(self, now, cols):
+        return []
+
+    def before_frame_write(self, shown):
+        pass
 
     def check_children(self):
         for name, c in self.children.items():
@@ -1148,7 +1227,7 @@ class Supervisor:
         rows = shutil.get_terminal_size((100, 40)).lines
         L = []
         title = S("1;7", " HELLO-MESH ") + S("90", "  the most anxious hello world ever written")
-        meta = f"epoch {self.epoch} · ceremonies {self.ceremonies} · recovery budget {self.budget}/{self.args.budget} · up {fmt_dur(now - self.started)}"
+        meta = f"epoch {self.epoch} · ceremonies {self.ceremonies} · recovery budget {self.budget}/{self.args.budget} · up {fmt_dur(now - self.started)}" + self.header_extra()
         L.append(title + " " * max(1, cols - visible_len(title) - len(meta) - 1) + S("90", meta))
         anx = self.anxiety(shown, now)
         bar_w = 24
@@ -1180,23 +1259,23 @@ class Supervisor:
                     cons = S("32", "YES") if p.consent else S("31", "NO")
                     reason = p.reason[: cols - 62]
                 L.append(f" {name:<5} {p.lang:<7} {pid!s:<8} {p.port:<6} {p.beats:<7} {last:<8} " + pad(cons, 9) + reason)
+            L.extend(self.extra_node_rows(now, cols))
             L.append("")
             L.append(S("1", " SURVEILLANCE MATRIX ") + S("90", "(row = watcher, column = watched; every node audits every other node)"))
-            L.append("        " + "".join(f"{n:<9}" for n in mesh.order))
-            for row in mesh.order:
+            names = self.matrix_names()
+            L.append("        " + "".join(f"{n:<9}" for n in names))
+            for row in names:
                 cells = []
-                stale = row != "py" and (not mesh.peers[row].heard or now - mesh.peers[row].last_seen > LATE_MS / 1000)
-                for col in mesh.order:
+                stale = self.matrix_row_stale(row, now)
+                for col in names:
                     if row == col:
                         cells.append(S("90", f"{'·':<9}"))
                         continue
-                    if row == "py":
-                        st = mesh.my_status_cache.get(col, "WAIT")
-                    else:
-                        st = mesh.peers[row].verdicts.get(col, "?") if not stale else "?"
+                    st = self.matrix_cell(row, col, now, stale)
                     cells.append(pad(S(ST_COLOR.get(st, "0"), st), 9))
                 tag = S("90", "  (silent: last word stale)") if stale else ""
                 L.append(f" {row:<6} " + "".join(cells) + tag)
+        L.extend(self.extra_panel(now, cols))
         L.append("")
 
         inner = cols - 4
@@ -1226,10 +1305,12 @@ class Supervisor:
                 else:
                     box.append(S("33", f"  hard fault → fresh certification ceremony in {left:.1f}s (budget {self.budget}/{self.args.budget})"))
             edge = "31"
+        box_top = len(L) + 1  # 1-based screen row: each frame is drawn from the top-left corner
         L.append(" " + S(edge, "╔" + "═" * inner + "╗"))
         for b in box:
             L.append(" " + S(edge, "║") + pad(b, inner) + S(edge, "║"))
         L.append(" " + S(edge, "╚" + "═" * inner + "╝"))
+        self.box_rows = (box_top, min(len(L), rows - 1))
         L.append("")
 
         L.append(S("1", " EVENTS"))
@@ -1244,6 +1325,7 @@ class Supervisor:
         L = L[: rows - 1]
         L.append(S("90", " Ctrl-C: orderly shutdown · Ctrl-C twice: immediate · break things: python3 chaos.py --help")[: cols + 9])
         frame = "\x1b[H" + "\x1b[K\n".join(L) + "\x1b[K\x1b[J"
+        self.before_frame_write(shown)
         with self.out_lock:
             sys.stdout.write(frame)
             sys.stdout.flush()
@@ -1325,6 +1407,7 @@ class Supervisor:
             elif not faults:
                 self.fault_since = None
                 self.fault_list = []
+            self.tick_hook(now)
             self.render(text, missing)
             time.sleep(0.1)
 

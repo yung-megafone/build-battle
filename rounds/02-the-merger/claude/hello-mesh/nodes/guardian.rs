@@ -348,6 +348,9 @@ struct Cfg {
     alarm: f64,
     cert: u32,
     challenge: Vec<u8>,
+    xgen: u64,
+    xkey: Option<[u8; 32]>,
+    xpeers: Option<Vec<XPeer>>,
 }
 
 struct Node {
@@ -369,6 +372,7 @@ struct Node {
     start: Instant,
     t0: f64,
     ppid: i64,
+    xm: Option<Xm>,
 }
 
 fn arr32(v: &[u8]) -> [u8; 32] {
@@ -394,6 +398,9 @@ fn parse_config(line: &str, myname: &str) -> Option<Cfg> {
         alarm: 3.0,
         cert: 5,
         challenge: Vec::new(),
+        xgen: 0,
+        xkey: None,
+        xpeers: None,
     };
     let (mut gk, mut gp, mut gs, mut gn) = (false, false, false, false);
     for tok in rest.split(' ') {
@@ -443,6 +450,9 @@ fn parse_config(line: &str, myname: &str) -> Option<Cfg> {
             "orphan" => cfg.orphan = ms(v)?,
             "alarm" => cfg.alarm = ms(v)?,
             "cert" => cfg.cert = v.parse().ok()?,
+            "xgen" => cfg.xgen = v.parse().ok()?,
+            "xkey" => cfg.xkey = Some(arr32(&from_hex(v, 32)?)),
+            "xpeers" => cfg.xpeers = Some(parse_xpeers(v)?),
             "challenge" => {
                 if v.len() % 2 != 0 || v.is_empty() || v.len() > 128 {
                     return None;
@@ -558,6 +568,10 @@ impl Node {
                 return;
             }
         };
+        if self.xm.is_some() && text.starts_with("XM1|") {
+            self.handle_xm(text, from_port, now);
+            return;
+        }
         let bar = match text.rfind('|') {
             Some(b) => b,
             None => {
@@ -695,6 +709,11 @@ impl Node {
         if self.recon_fail && why.is_empty() {
             why = "RECON shares do not add up".to_string();
         }
+        // Cross-mesh evidence joins the decision, AFTER every hello-mesh check.
+        let xwhy = self.xevaluate(now);
+        if why.is_empty() {
+            why = xwhy;
+        }
 
         let was = self.consent;
         if !why.is_empty() {
@@ -786,6 +805,12 @@ impl Node {
                 verd.push(format!("{}={}", self.peers[i].name, self.status(i, now).name()));
             }
         }
+        if let Some(x) = self.xm.as_ref() {
+            let names: Vec<String> = x.peers.iter().map(|p| p.name.clone()).collect();
+            for (i, nm) in names.iter().enumerate() {
+                verd.push(format!("{}={}", nm, self.xstatus(i, now).name()));
+            }
+        }
         self.seq += 1;
         let body = format!(
             "HB1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -809,6 +834,397 @@ impl Node {
             }
         }
         zeroize(&mut msg);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// XM1: the cross-mesh link to the greeting-control crew (merged system only).
+// Optional: without xkey/xpeers in CONFIG this node is pure hello-mesh.
+// XM1 = HB1's HMAC, generation and share evidence + HG1's monotonic stamps,
+// actual payload bytes, vote rows and return receipts.
+// ---------------------------------------------------------------------------
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+extern "C" {
+    fn clock_gettime(clk: i32, tp: *mut Timespec) -> i32;
+}
+
+/// CLOCK_MONOTONIC in milliseconds: the clock every process on this machine shares.
+fn mono_ms() -> i64 {
+    let mut t = Timespec { tv_sec: 0, tv_nsec: 0 };
+    unsafe { clock_gettime(1, &mut t) };
+    t.tv_sec * 1000 + t.tv_nsec / 1_000_000
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Xs {
+    Ok,
+    Wait,
+    Late,
+    Dead,
+    Bytes,
+    Claim,
+    Frame,
+    Seq,
+    Rcpt,
+}
+
+impl Xs {
+    fn name(self) -> &'static str {
+        match self {
+            Xs::Ok => "OK",
+            Xs::Wait => "WAIT",
+            Xs::Late => "LATE",
+            Xs::Dead => "DEAD",
+            Xs::Bytes => "BYTES",
+            Xs::Claim => "CLAIM",
+            Xs::Frame => "FRAME",
+            Xs::Seq => "SEQ",
+            Xs::Rcpt => "RCPT",
+        }
+    }
+}
+
+struct XPeer {
+    name: String,
+    port: u16,
+    heard: bool,
+    last_seen: f64,
+    last_seq: u64,
+    last_stamp: i64,
+    fault: Xs,
+    rcpt: u64,
+    native: String,
+    last_status: Option<Xs>,
+}
+
+struct Xm {
+    gen: u64,
+    key: [u8; 32],
+    peers: Vec<XPeer>,
+    seq: u64,
+    issued: [(u64, f64); 64],
+    alarm_until: f64,
+    alarm_why: String,
+}
+
+fn parse_xpeers(v: &str) -> Option<Vec<XPeer>> {
+    let mut out = Vec::new();
+    for ent in v.split(',') {
+        let mut p = ent.splitn(2, ':');
+        let name = p.next()?.to_string();
+        let port: u16 = p.next()?.parse().ok()?;
+        if name.is_empty() || name.len() > 15 || port == 0 || out.len() >= 4 {
+            return None;
+        }
+        out.push(XPeer {
+            name,
+            port,
+            heard: false,
+            last_seen: 0.0,
+            last_seq: 0,
+            last_stamp: 0,
+            fault: Xs::Ok,
+            rcpt: 0,
+            native: String::new(),
+            last_status: None,
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn new_xm(gen: u64, key: [u8; 32], peers: Vec<XPeer>) -> Xm {
+    Xm {
+        gen,
+        key,
+        peers,
+        seq: 0,
+        issued: [(0, 0.0); 64],
+        alarm_until: 0.0,
+        alarm_why: String::new(),
+    }
+}
+
+/// HG1-style evidence check of one authenticated XM1 frame from a greeting-control
+/// worker: hash the bytes it actually sent, compare them with MY OWN derivation.
+fn xm_evidence(f: &[&str], pexp: &[u8; 32], me: &str) -> Result<(String, u64), Xs> {
+    if f[5] == "!" || f[5].len() > 128 {
+        return Err(Xs::Bytes);
+    }
+    let raw: Vec<u8> = if f[5] == "-" {
+        Vec::new()
+    } else {
+        match from_hex(f[5], f[5].len() / 2) {
+            Some(b) => b,
+            None => return Err(Xs::Frame),
+        }
+    };
+    let d = sha256(&raw);
+    if to_hex(&d) != f[6] {
+        return Err(Xs::Claim);
+    }
+    if raw.len() != G_LEN || !ct_eq(&raw, &derive_greeting()) || !ct_eq(&d, pexp) {
+        return Err(Xs::Bytes);
+    }
+    let native = f[8];
+    if native.len() != 3 || !native.chars().all(|c| "GWLXFSBHRA".contains(c)) {
+        return Err(Xs::Frame);
+    }
+    let mut rcpt = 0;
+    for ent in f[10].split(',') {
+        let mut kv = ent.splitn(2, ':');
+        if let (Some(n), Some(v)) = (kv.next(), kv.next()) {
+            if n == me {
+                rcpt = v.parse().unwrap_or(0);
+            }
+        }
+    }
+    Ok((native.to_string(), rcpt))
+}
+
+impl Node {
+    fn xraise(&mut self, now: f64, why: String) {
+        log!("[XM1] ALARM: {}. Withholding my share until the cross-mesh link is clean again.", why);
+        let hold = self.cfg.alarm;
+        if let Some(x) = self.xm.as_mut() {
+            x.alarm_why = why;
+            x.alarm_until = now + hold;
+        }
+    }
+
+    fn xstatus(&self, i: usize, now: f64) -> Xs {
+        let x = match self.xm.as_ref() {
+            Some(x) => x,
+            None => return Xs::Ok,
+        };
+        let p = &x.peers[i];
+        if !p.heard {
+            return Xs::Wait;
+        }
+        let age = now - p.last_seen;
+        if age > self.cfg.dead {
+            return Xs::Dead;
+        }
+        if age > self.cfg.late {
+            return Xs::Late;
+        }
+        if p.fault != Xs::Ok {
+            return p.fault;
+        }
+        // HG1's return receipt: my outbound path to this peer must work as well.
+        if p.rcpt != 0 {
+            for &(s, t) in x.issued.iter() {
+                if s == p.rcpt {
+                    return if now - t <= self.cfg.late { Xs::Ok } else { Xs::Rcpt };
+                }
+            }
+        }
+        Xs::Rcpt
+    }
+
+    fn xroster(&mut self, s: &str) {
+        let (mut gen, mut key, mut peers) = (0u64, None, None);
+        for tok in s.split(' ') {
+            let mut kv = tok.splitn(2, '=');
+            match (kv.next(), kv.next()) {
+                (Some("gen"), Some(v)) => gen = v.parse().unwrap_or(0),
+                (Some("key"), Some(v)) => key = from_hex(v, 32).map(|b| arr32(&b)),
+                (Some("peers"), Some(v)) => peers = parse_xpeers(v),
+                _ => {}
+            }
+        }
+        match (key, peers) {
+            (Some(k), Some(p)) => {
+                let n = p.len();
+                self.xm = Some(new_xm(gen, k, p));
+                log!("[XM1] New cross-mesh generation {}: {} foreign peers rostered, fresh key. Re-certifying the border.", gen, n);
+            }
+            _ => log!("[XM1] Ignoring a malformed XROSTER. Trust nothing."),
+        }
+    }
+
+    fn handle_xm(&mut self, text: &str, from_port: u16, now: f64) {
+        let bar = match text.rfind('|') {
+            Some(b) => b,
+            None => {
+                self.xraise(now, "malformed XM1 frame".to_string());
+                return;
+            }
+        };
+        let (body, mac_hex) = (&text[..bar], &text[bar + 1..]);
+        let claimed = body.split('|').nth(2).unwrap_or("?").chars().take(15).collect::<String>();
+        let key = match self.xm.as_ref() {
+            Some(x) => x.key,
+            None => return,
+        };
+        let good = match from_hex(mac_hex, 32) {
+            Some(got) => ct_eq(&got, &hmac_sha256(&key, body.as_bytes())),
+            None => false,
+        };
+        if !good {
+            self.xraise(now, format!("FORGED XM1 frame claiming to be '{}' (bad HMAC)", claimed));
+            return;
+        }
+        let f: Vec<&str> = body.split('|').collect();
+        if f.len() != 11 {
+            self.xraise(now, "authenticated but malformed XM1 frame".to_string());
+            return;
+        }
+        let gen = self.xm.as_ref().map(|x| x.gen).unwrap_or(0);
+        if f[1].parse::<u64>().ok() != Some(gen) {
+            return; // a ghost from an older cross generation
+        }
+        let s = match self.xm.as_ref().and_then(|x| x.peers.iter().position(|p| p.name == f[2])) {
+            Some(s) => s,
+            None => {
+                self.xraise(now, format!("XM1 frame from unknown sender '{}'", claimed));
+                return;
+            }
+        };
+        let (pname, pport, pheard, plast) = {
+            let p = &self.xm.as_ref().unwrap().peers[s];
+            (p.name.clone(), p.port, p.heard, p.last_seq)
+        };
+        if from_port != pport {
+            self.xraise(now, format!("'{}' spoke XM1 from the wrong port ({}, expected {})", pname, from_port, pport));
+            return;
+        }
+        let seq: u64 = f[3].parse().unwrap_or(0);
+        if pheard && seq <= plast {
+            self.xraise(now, format!("REPLAYED XM1 frame from '{}' (seq {} <= {})", pname, seq, plast));
+            return;
+        }
+        let stamp: i64 = f[4].parse().unwrap_or(i64::MAX);
+        let pexp = self.cfg.pexp;
+        let myname = self.peers[self.me].name.clone();
+        let res = xm_evidence(&f, &pexp, &myname);
+        let nowms = mono_ms();
+        let p = &mut self.xm.as_mut().unwrap().peers[s];
+        p.heard = true;
+        p.last_seen = now;
+        p.last_seq = seq;
+        if stamp > nowms || stamp < p.last_stamp {
+            p.fault = Xs::Seq;
+            return;
+        }
+        p.last_stamp = stamp;
+        match res {
+            Ok((native, rcpt)) => {
+                p.native = native;
+                p.rcpt = rcpt;
+                p.fault = Xs::Ok;
+            }
+            Err(e) => p.fault = e,
+        }
+    }
+
+    /// Merged system: the greeting-control crew is watched as closely as my own peers,
+    /// and a veto inside that crew (its HG1 vote rows) withholds my share. Returns the
+    /// first cross-mesh reason to veto, or an empty string.
+    fn xevaluate(&mut self, now: f64) -> String {
+        let n = match self.xm.as_ref() {
+            Some(x) => x.peers.len(),
+            None => return String::new(),
+        };
+        for i in 0..n {
+            let st = self.xstatus(i, now);
+            let (name, prev) = {
+                let p = &self.xm.as_ref().unwrap().peers[i];
+                (p.name.clone(), p.last_status)
+            };
+            if prev != Some(st) {
+                match st {
+                    Xs::Ok if prev == Some(Xs::Wait) => {
+                        log!("[XM1] First authenticated cross-mesh frame from {}, receipt verified. The other mesh is real. Probably.", name)
+                    }
+                    Xs::Ok if prev.is_some() => log!("[XM1] {} is back to OK across the mesh boundary. Suspiciously OK.", name),
+                    Xs::Ok | Xs::Wait => {}
+                    _ => log!("[XM1] {} is {} (cross-mesh evidence).", name, st.name()),
+                }
+                self.xm.as_mut().unwrap().peers[i].last_status = Some(st);
+            }
+        }
+        let x = self.xm.as_ref().unwrap();
+        if now < x.alarm_until {
+            return format!("xALARM {}", x.alarm_why);
+        }
+        for i in 0..n {
+            let st = self.xstatus(i, now);
+            let p = &x.peers[i];
+            if st == Xs::Late || st == Xs::Dead {
+                return format!("xsees {}:{} {:.1}s", p.name, st.name(), now - p.last_seen);
+            } else if st != Xs::Ok {
+                return format!("xsees {}:{}", p.name, st.name());
+            }
+        }
+        for p in x.peers.iter() {
+            if p.native != "GGG" {
+                return format!("xflight {} reports {}", p.name, p.native);
+            }
+        }
+        String::new()
+    }
+
+    /// One XM1 frame to every greeting-control worker, signed with the cross key.
+    fn send_xm(&mut self) {
+        if self.xm.is_none() {
+            return;
+        }
+        let now = self.now();
+        let bytes = to_hex(&self.vault[V_INTEG..V_INTEG + G_LEN]); // my actual integrity copy
+        let claim = to_hex(&sha256(&self.vault[V_INTEG..V_INTEG + G_LEN]));
+        let mut share = if self.consent {
+            to_hex(&self.vault[V_SHARE..V_SHARE + G_LEN])
+        } else {
+            "-".to_string()
+        };
+        let mut native = Vec::new();
+        for i in 0..self.peers.len() {
+            if i != self.me {
+                native.push(format!("{}={}", self.peers[i].name, self.status(i, now).name()));
+            }
+        }
+        let n = self.xm.as_ref().unwrap().peers.len();
+        let (mut cross, mut rcpt) = (Vec::new(), Vec::new());
+        for i in 0..n {
+            let st = self.xstatus(i, now);
+            let p = &self.xm.as_ref().unwrap().peers[i];
+            cross.push(format!("{}={}", p.name, st.name()));
+            rcpt.push(format!("{}:{}", p.name, p.last_seq));
+        }
+        let myname = self.peers[self.me].name.clone();
+        let x = self.xm.as_mut().unwrap();
+        x.seq += 1;
+        let body = format!(
+            "XM1|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            x.gen,
+            myname,
+            x.seq,
+            mono_ms(),
+            bytes,
+            claim,
+            share,
+            native.join(";"),
+            cross.join(";"),
+            rcpt.join(",")
+        );
+        let mac = to_hex(&hmac_sha256(&x.key, body.as_bytes()));
+        let idx = (x.seq % 64) as usize;
+        x.issued[idx] = (x.seq, now);
+        let ports: Vec<u16> = x.peers.iter().map(|p| p.port).collect();
+        let mut msg = format!("{}|{}", body, mac).into_bytes();
+        for port in ports {
+            let _ = self.sock.send_to(&msg, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        }
+        zeroize(&mut msg);
+        unsafe { zeroize(share.as_bytes_mut()) };
     }
 }
 
@@ -973,7 +1389,15 @@ fn main() {
         start: Instant::now(),
         t0: 0.0,
         ppid,
+        xm: None,
     };
+
+    if let (Some(k), Some(p)) = (node.cfg.xkey, node.cfg.xpeers.take()) {
+        node.xm = Some(new_xm(node.cfg.xgen, k, p));
+    }
+    if let Some(k) = node.cfg.xkey.as_mut() {
+        zeroize(k);
+    }
 
     // Seal the vault: random canaries, my own derivation, my share.
     let mut canary = [0u8; CANARY_LEN];
@@ -1052,6 +1476,13 @@ fn main() {
                     p.last_seen = now;
                 }
             }
+            if let Some(x) = node.xm.as_mut() {
+                for p in x.peers.iter_mut() {
+                    if p.heard {
+                        p.last_seen = now;
+                    }
+                }
+            }
             node.clean = 0;
             next_beat = now;
         }
@@ -1074,6 +1505,8 @@ fn main() {
                     if l == "SHUTDOWN" {
                         log!("Orderly shutdown requested. Zeroizing my vault on the way out.");
                         node.bye("shutdown", 0);
+                    } else if let Some(rest) = l.strip_prefix("XROSTER ") {
+                        node.xroster(rest);
                     }
                 }
                 Ok(None) | Err(TryRecvError::Disconnected) => node.bye("stdin-closed", 0),
@@ -1099,6 +1532,7 @@ fn main() {
         if now >= next_beat {
             node.evaluate(now);
             node.send_beat();
+            node.send_xm();
             next_beat += node.cfg.beat;
             if next_beat < now {
                 next_beat = now + node.cfg.beat;

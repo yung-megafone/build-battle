@@ -28,12 +28,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD = os.path.join(HERE, "build")
 STATE = os.path.join(HERE, "run", "state.json")
 NODE_BINS = ("guardian", "sentry", "warden")
+# Merged system: launch the ONE merged program (only HOW the system starts changed),
+# and widen the orphan scan to greeting-control's workers and the merge helpers.
+MERGED_MAIN = os.path.join(HERE, "..", "main.py")
+MERGED_BUILD = os.path.normpath(os.path.join(HERE, "..", "build"))
+GC_WORKERS = ("inspector.pl", "auditor.js")
 
 
 class Run:
     def __init__(self, *extra, preexec_fn=None):
         self.p = subprocess.Popen(
-            [sys.executable, "-u", os.path.join(HERE, "main.py"), "--plain", *extra],
+            [sys.executable, "-u", MERGED_MAIN, "--plain", *extra],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, cwd=HERE,
             preexec_fn=preexec_fn,
         )
@@ -104,12 +109,17 @@ def mesh_processes():
             continue
         try:
             with open(f"/proc/{d}/cmdline", "rb") as f:
-                cmd = f.read().split(b"\0")[0].decode(errors="replace")
+                argv = [a.decode(errors="replace") for a in f.read().split(b"\0")]
+                cmd = argv[0]
             with open(f"/proc/{d}/stat") as f:
                 zombie = f.read().split(") ", 1)[1].split()[0] == "Z"
         except (OSError, IndexError):
             continue
         if not zombie and cmd.startswith(BUILD) and os.path.basename(cmd) in NODE_BINS:
+            found.append((int(d), os.path.basename(cmd)))
+        elif not zombie and len(argv) > 1 and os.path.basename(argv[1]) in GC_WORKERS:
+            found.append((int(d), os.path.basename(argv[1])))
+        elif not zombie and cmd.startswith(MERGED_BUILD):
             found.append((int(d), os.path.basename(cmd)))
     return found
 

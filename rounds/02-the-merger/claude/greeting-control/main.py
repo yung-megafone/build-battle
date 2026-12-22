@@ -43,6 +43,8 @@ REASON = {
     "B": "payload bytes differ from flight copy", "H": "SHA-256 claim failed independent check",
     "R": "payload missing, unreadable or oversized", "A": "return receipt missing or expired",
 }
+# Merged system only: a live protocol tap, TAP(proto, direction, link, frame). None = off.
+TAP = None
 FRAME = re.compile(rb"HG1 ([012]) ([1-9][0-9]{0,14}) ([0-9]{1,15}) (!|-|(?:[0-9a-f]{2}){1,64}) ([0-9a-f]{64}) ([GWLXFSBHRA]{3}) ([0-9]{1,15}) ([0-9]{1,15}) ([0-9]{1,15})")
 
 
@@ -95,6 +97,8 @@ class Peer:
         if not frame:
             self.fault = "X"
             return
+        if TAP is not None:
+            TAP("HG1", "in", NAMES[self.index], frame)
         match = FRAME.fullmatch(frame)
         if not match or int(match[1]) != self.index:
             self.fault = "F"
@@ -124,7 +128,12 @@ class Peer:
 
 
 class Mission:
-    def __init__(self, own_fd, links, children):
+    def __init__(self, own_fd, links, children, printer=None, gate=None):
+        # Merged system only: `printer` routes the flight recorder into the shared event feed;
+        # `gate` adds the other mesh's consent, so the greeting needs BOTH meshes.
+        self.printer = printer
+        self.gate = gate
+        self.display_open = False
         self.fd = own_fd
         self.peers = {i: Peer(i, s) for i, s in links.items()}
         self.children = children
@@ -150,7 +159,10 @@ class Mission:
         self.log_id += 1
         age = (now() - self.started) / 1000
         self.log.append([self.log_id, round(age, 2), level, message])
-        print(f"[T+{age:07.2f}] {level:8s} {message}", flush=True)
+        if self.printer is not None:
+            self.printer(level, message, age)
+        else:
+            print(f"[T+{age:07.2f}] {level:8s} {message}", flush=True)
 
     def step(self):
         self.audit_count += 1
@@ -178,6 +190,8 @@ class Mission:
             for peer in self.peers.values():
                 try:
                     peer.sock.send(frame)
+                    if TAP is not None:
+                        TAP("HG1", "out", NAMES[peer.index], frame)
                 except BlockingIOError:
                     pass  # Bounded queues. The outstanding receipt will expire.
                 except OSError:
@@ -249,6 +263,15 @@ class Mission:
             payload=raw.decode("ascii") if self.open else None,
             faults=[f"{NAMES[a]} vetoes {NAMES[b]}: {reason}" for (a, b), reason in faults.items()],
         )
+        if self.gate is not None:
+            extra = self.gate(raw, self.open, stamp)
+            self.data["payload"] = extra["payload"]
+            self.data["faults"] = self.data["faults"] + extra["faults"]
+            self.data["cross"], self.data["mesh"] = extra["cross"], extra["mesh"]
+            if self.data["payload"] is None:
+                self.data["phase"] = "HOLD" if self.data["faults"] or self.open else "ROLL CALL"
+            self.valid_until = min(self.valid_until, extra["lease_until"])
+        self.display_open = self.data["payload"] is not None
         if any(old.get(k) != self.data[k] for k in ("phase", "rounds", "rows", "seq", "faults")):
             self.revision += 1
             self.changed.set()
@@ -256,10 +279,10 @@ class Mission:
 
     def snapshot(self):
         data = dict(self.data)
-        remaining = max(0, self.valid_until - now()) if self.open else 0
+        remaining = max(0, self.valid_until - now()) if self.display_open else 0
         if remaining == 0:
             data["payload"] = None
-            if self.open:
+            if self.display_open:
                 data["phase"] = "HOLD"
         return dict(data, revision=self.revision, lease_ms=remaining, logs=list(self.log))
 
